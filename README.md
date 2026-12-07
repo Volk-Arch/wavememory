@@ -26,7 +26,7 @@ Drop-in OpenAI-compatible proxy for **LM Studio / Ollama / vLLM** that turns any
 pip install wavememory
 
 # Or from source
-git clone https://github.com/<you>/wavememory.git
+git clone https://github.com/Volk-Arch/wavememory.git
 cd wavememory
 pip install .
 

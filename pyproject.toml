@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "wavememory"
 version = "0.1.0"
-description = "Holographic associative memory for edge RAG & Sleep-on-Overflow proxy: directional, O(1) RAM, numpy only"
+description = "O(1) directional holographic memory & Sleep-on-Overflow OpenAI proxy for local LLMs (LM Studio / Ollama) — 10 MB RAM, NumPy only"
 readme = "README.md"
 license = "Apache-2.0"
 authors = [
@@ -16,7 +16,33 @@ dependencies = [
     "numpy>=1.24",
     "scipy>=1.10",
 ]
-keywords = ["rag", "memory", "llm", "edge", "holographic", "local-llm", "lm-studio", "ollama"]
+keywords = [
+    "rag",
+    "llm-memory",
+    "long-term-memory",
+    "local-llm",
+    "lm-studio",
+    "ollama",
+    "openai-proxy",
+    "edge-ai",
+    "associative-memory",
+    "holographic-memory",
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
+
+[project.urls]
+Homepage = "https://github.com/Volk-Arch/wavememory"
+Repository = "https://github.com/Volk-Arch/wavememory"
+Issues = "https://github.com/Volk-Arch/wavememory/issues"
 
 [project.scripts]
 wavememory-proxy = "wavememory.proxy:main"
