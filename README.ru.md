@@ -1,6 +1,6 @@
 # WaveMemory
 
-[English](README.md) | [Русский](README.ru.md)
+[English](https://github.com/Volk-Arch/wavememory/blob/main/README.md) | [Русский](https://github.com/Volk-Arch/wavememory/blob/main/README.ru.md)
 
 **Голографическая ассоциативная память для edge RAG и локальных LLM: направленная (`A → B ≠ B → A`), фиксированный объём `O(1)`, 10 МБ RAM, только NumPy + SciPy.**
 
@@ -22,7 +22,7 @@ Drop-in OpenAI-совместимый прокси для **LM Studio / Ollama /
 ## Установка
 
 ```bash
-# Через PyPI (после публикации)
+# Через PyPI
 pip install wavememory
 
 # Или из исходников
@@ -58,7 +58,44 @@ curl http://127.0.0.1:1235/v1/chat/completions \
   -d '{"messages":[{"role":"user","content":"Запомни: проект Аврора-9, дедлайн в пятницу."}]}'
 ```
 
-Прокси сохраняет исходный `system` prompt клиента, прозрачно стримит SSE (`stream: true`), пробрасывает `/v1/models` и CORS и автоматически сворачивает старые реплики при приближении к `--context`.
+Прокси сохраняет исходный `system` prompt клиента, прозрачно стримит SSE (`stream: true`), пробрасывает `/v1/models` и CORS и автоматически сворачивает старые реплики при приближении к `--context`. Память сама загружается при запуске и асинхронно сохраняется в `~/.wavememory/mem.wmem` — вручную ничего сохранять и подгружать не нужно.
+
+### Проверка в терминале (без сторонних приложений)
+
+Можно протестировать долговременную память сразу в консоли, не настраивая Open WebUI / Cline / ChatBox:
+
+1. **Окно 1** — запустите LM Studio или Ollama, затем прокси:
+   ```bash
+   wavememory-proxy --port 1235 --upstream http://127.0.0.1:1234/v1
+   ```
+2. **Окно 2** — запустите мини-чат (работает в Windows PowerShell, Linux и macOS без доп. пакетов):
+   ```bash
+   python -c "
+   import json, urllib.request
+   msgs = []
+   print('Чат через WaveMemory (:new — очистить историю чата, :stats — статистика, :q — выход)')
+   while True:
+       u = input('\nТы> ').strip()
+       if not u or u == ':q': break
+       if u == ':new':
+           msgs = []; print('--- Контекст чата очищен (память WaveMemory осталась!) ---'); continue
+       if u == ':stats':
+           print(urllib.request.urlopen('http://127.0.0.1:1235/stats').read().decode()); continue
+       msgs.append({'role': 'user', 'content': u})
+       req = urllib.request.Request('http://127.0.0.1:1235/v1/chat/completions',
+           data=json.dumps({'messages': msgs}).encode(),
+           headers={'Content-Type': 'application/json'})
+       with urllib.request.urlopen(req, timeout=180) as r:
+           ans = json.loads(r.read().decode())['choices'][0]['message']['content']
+       msgs.append({'role': 'assistant', 'content': ans})
+       print(f'\nLLM> {ans}')
+   "
+   ```
+3. **Как убедиться, что память работает:**
+   - Сообщите факт: `Запомни: код запуска маяка — аметист-742.`
+   - Введите `:new` — история сообщений очистится (как будто вы открыли новый пустой чат).
+   - Спросите: `Какой код запуска маяка?` — WaveMemory поднимет факт из волновой памяти и модель ответит верно.
+   - Можно даже остановить и перезапустить `wavememory-proxy` — файл `~/.wavememory/mem.wmem` подгрузится автоматически, и модель всё равно вспомнит.
 
 ---
 
@@ -186,4 +223,4 @@ docker run -p 1235:1235 -v wavememory_data:/data \
 
 ## Лицензия
 
-Apache License 2.0 — Copyright 2026 Igor Kriusov. См. [`LICENSE`](LICENSE) и [`NOTICE`](NOTICE).
+Apache License 2.0 — Copyright 2026 Igor Kriusov. См. [`LICENSE`](https://github.com/Volk-Arch/wavememory/blob/main/LICENSE) и [`NOTICE`](https://github.com/Volk-Arch/wavememory/blob/main/NOTICE).

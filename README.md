@@ -1,6 +1,6 @@
 # WaveMemory
 
-[English](README.md) | [Русский](README.ru.md)
+[English](https://github.com/Volk-Arch/wavememory/blob/main/README.md) | [Русский](https://github.com/Volk-Arch/wavememory/blob/main/README.ru.md)
 
 **Holographic associative memory for edge RAG & local LLMs: directional (`A → B ≠ B → A`), `O(1)` memory footprint, 10 MB RAM, NumPy + SciPy only.**
 
@@ -22,7 +22,7 @@ Drop-in OpenAI-compatible proxy for **LM Studio / Ollama / vLLM** that turns any
 ## Installation
 
 ```bash
-# From PyPI (once published)
+# From PyPI
 pip install wavememory
 
 # Or from source
@@ -58,7 +58,44 @@ curl http://127.0.0.1:1235/v1/chat/completions \
   -d '{"messages":[{"role":"user","content":"Remember: project Aurora-9 deadline is Friday."}]}'
 ```
 
-The proxy preserves your client's `system` prompt, transparently streams SSE (`stream: true`), forwards `/v1/models` and CORS, and consolidates older turns automatically when the window approaches `--context`.
+The proxy preserves your client's `system` prompt, transparently streams SSE (`stream: true`), forwards `/v1/models` and CORS, and consolidates older turns automatically when the window approaches `--context`. Memory is loaded on startup and saved asynchronously to `~/.wavememory/mem.wmem` automatically — no manual save/load required.
+
+### Try in terminal (no chat app needed)
+
+Want to test live long-term memory right away without configuring any GUI client?
+
+1. **Terminal 1** — start LM Studio / Ollama, then start the proxy:
+   ```bash
+   wavememory-proxy --port 1235 --upstream http://127.0.0.1:1234/v1
+   ```
+2. **Terminal 2** — run this zero-dependency mini-chat (works on Windows PowerShell, Linux, and macOS):
+   ```bash
+   python -c "
+   import json, urllib.request
+   msgs = []
+   print('WaveMemory CLI chat (:new = clear chat context, :stats = memory stats, :q = quit)')
+   while True:
+       u = input('\nYou> ').strip()
+       if not u or u == ':q': break
+       if u == ':new':
+           msgs = []; print('--- Chat history cleared (WaveMemory persists!) ---'); continue
+       if u == ':stats':
+           print(urllib.request.urlopen('http://127.0.0.1:1235/stats').read().decode()); continue
+       msgs.append({'role': 'user', 'content': u})
+       req = urllib.request.Request('http://127.0.0.1:1235/v1/chat/completions',
+           data=json.dumps({'messages': msgs}).encode(),
+           headers={'Content-Type': 'application/json'})
+       with urllib.request.urlopen(req, timeout=180) as r:
+           ans = json.loads(r.read().decode())['choices'][0]['message']['content']
+       msgs.append({'role': 'assistant', 'content': ans})
+       print(f'\nLLM> {ans}')
+   "
+   ```
+3. **Test memory survival:**
+   - Tell the model a fact: `Remember: lighthouse launch code is amethyst-742.`
+   - Type `:new` to wipe the chat history (simulating a brand-new empty chat).
+   - Ask: `What is the lighthouse launch code?` — WaveMemory retrieves it automatically.
+   - You can even stop and restart `wavememory-proxy` — it reloads `~/.wavememory/mem.wmem` automatically and still remembers.
 
 ---
 
@@ -182,5 +219,5 @@ docker run -p 1235:1235 -v wavememory_data:/data \
 
 ## License
 
-Apache License 2.0 — Copyright 2026 Igor Kriusov. See [`LICENSE`](LICENSE) and [`NOTICE`](NOTICE).
+Apache License 2.0 — Copyright 2026 Igor Kriusov. See [`LICENSE`](https://github.com/Volk-Arch/wavememory/blob/main/LICENSE) and [`NOTICE`](https://github.com/Volk-Arch/wavememory/blob/main/NOTICE).
 
