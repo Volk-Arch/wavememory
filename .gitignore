@@ -19,6 +19,7 @@ env/
 # WaveMemory runtime files
 *.wmem
 .wavememory/
+docs/
 
 # IDE / OS
 .vscode/

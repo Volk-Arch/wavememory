@@ -72,8 +72,9 @@ Want to test live long-term memory right away without configuring any GUI client
    ```bash
    python -c "
    import json, urllib.request
+   m = json.loads(urllib.request.urlopen('http://127.0.0.1:1235/v1/models').read().decode())['data'][0]['id']
    msgs = []
-   print('WaveMemory CLI chat (:new = clear chat context, :stats = memory stats, :q = quit)')
+   print(f'WaveMemory CLI chat [{m}] (:new = clear chat context, :stats = memory stats, :q = quit)')
    while True:
        u = input('\nYou> ').strip()
        if not u or u == ':q': break
@@ -83,7 +84,7 @@ Want to test live long-term memory right away without configuring any GUI client
            print(urllib.request.urlopen('http://127.0.0.1:1235/stats').read().decode()); continue
        msgs.append({'role': 'user', 'content': u})
        req = urllib.request.Request('http://127.0.0.1:1235/v1/chat/completions',
-           data=json.dumps({'messages': msgs}).encode(),
+           data=json.dumps({'model': m, 'messages': msgs}).encode(),
            headers={'Content-Type': 'application/json'})
        with urllib.request.urlopen(req, timeout=180) as r:
            ans = json.loads(r.read().decode())['choices'][0]['message']['content']
@@ -122,6 +123,8 @@ Want to test live long-term memory right away without configuring any GUI client
 | `medium` *(default)* | ~10 MB | ~4 000 items | Laptop / daily assistant |
 | `large` | ~40 MB | ~16 000 items | Multi-month personal memory |
 | `xl` | ~120 MB | ~48 000 items | Large codebases / team agent |
+
+> Need more capacity? Resize live via `POST /resize` (`{"n_units": 32768, "k_bonds": 128}`) or keep separate files per project with `--memory work.wmem`.
 
 ### Isolating memory per chat / project
 - **Shared across chats (default):** one assistant remembers you in every new chat (`http://127.0.0.1:1235/v1`).

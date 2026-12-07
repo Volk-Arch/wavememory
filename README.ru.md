@@ -72,8 +72,9 @@ curl http://127.0.0.1:1235/v1/chat/completions \
    ```bash
    python -c "
    import json, urllib.request
+   m = json.loads(urllib.request.urlopen('http://127.0.0.1:1235/v1/models').read().decode())['data'][0]['id']
    msgs = []
-   print('Чат через WaveMemory (:new — очистить историю чата, :stats — статистика, :q — выход)')
+   print(f'Чат через WaveMemory [{m}] (:new — очистить историю чата, :stats — статистика, :q — выход)')
    while True:
        u = input('\nТы> ').strip()
        if not u or u == ':q': break
@@ -83,7 +84,7 @@ curl http://127.0.0.1:1235/v1/chat/completions \
            print(urllib.request.urlopen('http://127.0.0.1:1235/stats').read().decode()); continue
        msgs.append({'role': 'user', 'content': u})
        req = urllib.request.Request('http://127.0.0.1:1235/v1/chat/completions',
-           data=json.dumps({'messages': msgs}).encode(),
+           data=json.dumps({'model': m, 'messages': msgs}).encode(),
            headers={'Content-Type': 'application/json'})
        with urllib.request.urlopen(req, timeout=180) as r:
            ans = json.loads(r.read().decode())['choices'][0]['message']['content']
@@ -122,6 +123,8 @@ curl http://127.0.0.1:1235/v1/chat/completions \
 | `medium` *(по умолчанию)* | ~10 МБ | ~4 000 записей | Ноутбук / ежедневный ассистент |
 | `large` | ~40 МБ | ~16 000 записей | Личная память на месяцы и годы |
 | `xl` | ~120 МБ | ~48 000 записей | Большие кодовые базы / командный агент |
+
+> Нужно ещё больше? Измените размер на лету через `POST /resize` (`{"n_units": 32768, "k_bonds": 128}`) или разделите проекты по отдельным файлам с `--memory work.wmem`.
 
 
 ---
