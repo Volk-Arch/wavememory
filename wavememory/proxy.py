@@ -1,0 +1,313 @@
+# Copyright 2026 Igor Kriusov
+# Licensed under the Apache License, Version 2.0 (the "License").
+"""Drop-in OpenAI-compatible HTTP proxy for WaveMemory (Sleep-on-Overflow, pure Python stdlib)."""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import re
+import threading
+import urllib.error
+import urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+from .engine import MEMORY_PROFILES, HolographicMemory
+from .sleep_context import SleepContextManager, _msg_text, detect_upstream_context
+
+_CHAT_PATH_RE = re.compile(r"^/c/([^/]+)(/.*)$")
+
+
+def _default_memory_path() -> Path:
+    return Path.home() / ".wavememory" / "mem.wmem"
+
+
+def _is_important_reply(reply: str) -> bool:
+    """Короткие подтверждения («принял», «ok», «запомнено») не засоряют память дублями —
+    в память при ответе ассистента попадают только содержательные ответы (>= 45 симв),
+    а всё остальное попадёт при естественном вытеснении из окна."""
+    s = (reply or "").strip()
+    return len(s) >= 45 and not s.lower().startswith(("запомнено", "принял", "принято", "понял", "noted", "got it"))
+
+
+def _split_chat_path(path: str) -> tuple[str | None, str]:
+    """Извлекает необязательный префикс `/c/<chat_id>/v1/...` → `(chat_id, '/v1/...')`."""
+    m = _CHAT_PATH_RE.match(path or "")
+    if m:
+        return m.group(1), m.group(2)
+    return None, path
+
+
+def _auto_chat_id(messages: list[dict]) -> str:
+    """Автоматический fingerprint ветки чата по первому пользовательскому сообщению (когда включён `--isolate-chats auto`)."""
+    first_u = next((_msg_text(m) for m in messages if m.get("role") == "user" and _msg_text(m)), "")
+    if not first_u:
+        return "global"
+    h = hashlib.blake2b(first_u[:256].encode("utf-8"), digest_size=6).hexdigest()
+    return f"chat_{h}"
+
+
+def make_handler(
+    ctx: SleepContextManager,
+    upstream: str,
+    default_model: str = "",
+    api_key: str = "lm-studio",
+    save_path: Path | None = None,
+    isolate_chats: str = "shared",
+):
+    up = upstream.rstrip("/")
+    lock = threading.Lock()
+    save_lock = threading.Lock()
+
+    def _save_async():
+        if not save_path:
+            return
+        def _run():
+            with save_lock:
+                with lock:
+                    ctx.memory.save(save_path)
+        threading.Thread(target=_run, daemon=True).start()
+
+    class _Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def _cors(self):
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+            self.send_header("Access-Control-Allow-Headers", "Authorization, Content-Type")
+
+        def _send_json(self, code: int, obj: dict):
+            raw = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+            self.send_response(code)
+            self._cors()
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def do_OPTIONS(self):
+            self.send_response(204)
+            self._cors()
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        def do_GET(self):
+            _chat_ns, clean_path = _split_chat_path(self.path)
+            if clean_path.startswith(("/health", "/stats")):
+                with lock:
+                    st = ctx.stats()
+                return self._send_json(200, {"ok": True, "stats": st})
+            if clean_path.startswith("/v1/"):
+                return self._proxy_passthrough("GET", None, clean_path)
+            return self._send_json(404, {"error": "not found"})
+
+        def _proxy_passthrough(self, method: str, payload: bytes | None, clean_path: str | None = None):
+            p = clean_path if clean_path is not None else self.path
+            rel = p[3:] if p.startswith("/v1") and up.endswith("/v1") else p
+            hdrs = {"Authorization": self.headers.get("Authorization") or f"Bearer {api_key}"}
+            if payload is not None:
+                hdrs["Content-Type"] = "application/json"
+            req = urllib.request.Request(f"{up}{rel}", data=payload, headers=hdrs, method=method)
+            try:
+                with urllib.request.urlopen(req, timeout=120.0) as resp:
+                    raw = resp.read()
+                    self.send_response(resp.status)
+                    self._cors()
+                    self.send_header("Content-Type", resp.headers.get("Content-Type", "application/json"))
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.end_headers()
+                    self.wfile.write(raw)
+            except urllib.error.HTTPError as e:
+                raw = e.read()
+                self.send_response(e.code)
+                self._cors()
+                self.send_header("Content-Type", e.headers.get("Content-Type", "application/json"))
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+            except Exception as e:
+                self._send_json(502, {"error": f"upstream error: {e}"})
+
+        def do_POST(self):
+            url_ns, clean_path = _split_chat_path(self.path)
+            n = int(self.headers.get("Content-Length", "0"))
+            raw_in = self.rfile.read(n) if n > 0 else b"{}"
+            try:
+                body = json.loads(raw_in.decode("utf-8") or "{}")
+            except Exception:
+                return self._send_json(400, {"error": "invalid JSON"})
+
+            if clean_path.startswith("/sleep"):
+                with lock:
+                    res = ctx.memory.sleep(hours=float(body.get("hours", 8.0)))
+                _save_async()
+                return self._send_json(200, {"ok": True, "sleep": res})
+
+            if clean_path.startswith("/resize"):
+                with lock:
+                    st = ctx.memory.resize(
+                        size=body.get("size"),
+                        n_units=body.get("n_units"),
+                        k_bonds=body.get("k_bonds"),
+                        max_items=body.get("max_items"),
+                    )
+                _save_async()
+                return self._send_json(200, {"ok": True, "stats": st})
+
+            if clean_path.startswith("/v1/chat/completions"):
+                return self._handle_chat(body, url_ns)
+
+            if clean_path.startswith("/v1/"):
+                return self._proxy_passthrough("POST", raw_in, clean_path)
+            return self._send_json(404, {"error": "not found"})
+
+        def _resolve_namespace(self, body: dict, url_ns: str | None) -> str | None:
+            """Определяет пространство памяти чата: URL `/c/<id>/v1` > заголовок `X-WaveMemory-Chat` >
+            поле OpenAI `user` > авто-отпечаток ветки (при `--isolate-chats auto`), либо `None` (общая память)."""
+            if url_ns:
+                return url_ns
+            hdr_ns = (self.headers.get("X-WaveMemory-Chat") or self.headers.get("X-Session-Id") or "").strip()
+            if hdr_ns:
+                return hdr_ns
+            if isolate_chats == "auto":
+                u = str(body.get("user") or "").strip()
+                return u if u else _auto_chat_id(body.get("messages") or [])
+            return None
+
+        def _handle_chat(self, body: dict, url_ns: str | None = None):
+            msgs_in = body.get("messages") or []
+            stream = bool(body.get("stream", False))
+            ns = self._resolve_namespace(body, url_ns)
+            ns_store = ns if ns else "global"
+            with lock:
+                enriched, recalled, _meta = ctx.prepare_messages(msgs_in, namespace=ns)
+            fwd = dict(body)
+            if not fwd.get("model") and default_model:
+                fwd["model"] = default_model
+            fwd["messages"] = enriched
+            auth = self.headers.get("Authorization") or f"Bearer {api_key}"
+            req = urllib.request.Request(
+                f"{up}/chat/completions",
+                data=json.dumps(fwd, ensure_ascii=False).encode("utf-8"),
+                headers={"Content-Type": "application/json", "Authorization": auth},
+                method="POST",
+            )
+            try:
+                resp = urllib.request.urlopen(req, timeout=180.0)
+            except urllib.error.HTTPError as e:
+                raw = e.read()
+                self.send_response(e.code)
+                self._cors()
+                self.send_header("Content-Type", e.headers.get("Content-Type", "application/json"))
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+                return
+            except Exception as e:
+                return self._send_json(502, {"error": f"upstream error: {e}"})
+
+            if stream:
+                self.send_response(200)
+                self._cors()
+                self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+                self.send_header("Cache-Control", "no-cache")
+                self.send_header("Connection", "close")
+                self.end_headers()
+                chunks: list[str] = []
+                try:
+                    for raw_line in resp:
+                        self.wfile.write(raw_line)
+                        self.wfile.flush()
+                        line = raw_line.decode("utf-8", errors="ignore").strip()
+                        if line.startswith("data:") and line != "data: [DONE]":
+                            try:
+                                ev = json.loads(line[5:].strip())
+                                delta = ev.get("choices", [{}])[0].get("delta", {}).get("content")
+                                if delta:
+                                    chunks.append(str(delta))
+                            except Exception:
+                                pass
+                finally:
+                    resp.close()
+                reply = "".join(chunks).strip()
+                if reply and _is_important_reply(reply):
+                    with lock:
+                        ctx._archive_message("assistant", reply, salience=1.0, namespace=ns_store)
+                        ctx._maybe_sleep()
+                    _save_async()
+                return
+
+            with resp:
+                ans = json.loads(resp.read().decode("utf-8"))
+            reply = ans.get("choices", [{}])[0].get("message", {}).get("content", "")
+            with lock:
+                if reply and _is_important_reply(reply):
+                    ctx._archive_message("assistant", reply, salience=1.0, namespace=ns_store)
+                    ctx._maybe_sleep()
+                st = ctx.stats()
+            _save_async()
+            ans["wavememory"] = {"recalled": len(recalled), "namespace": ns_store, "stats": st}
+            return self._send_json(200, ans)
+
+        def log_message(self, fmt, *args):
+            return
+
+    return _Handler
+
+
+def main() -> int:
+    p = argparse.ArgumentParser(description="WaveMemory — Sleep-on-Overflow OpenAI-compatible proxy")
+    p.add_argument("--host", default=os.environ.get("HOST", "127.0.0.1"))
+    p.add_argument("--port", type=int, default=int(os.environ.get("PORT", "1235")))
+    p.add_argument("--upstream", default=os.environ.get("UPSTREAM", "http://127.0.0.1:1234/v1"))
+    p.add_argument("--model", default=os.environ.get("MODEL", ""))
+    p.add_argument("--api-key", default=os.environ.get("API_KEY", "lm-studio"))
+    p.add_argument("--context", default=os.environ.get("CONTEXT", "auto"),
+                   help="Model context window in tokens, or 'auto' to detect from LM Studio / Ollama / vLLM")
+    p.add_argument("--size", default=os.environ.get("MEMORY_SIZE", "medium"), choices=list(MEMORY_PROFILES),
+                   help="Memory size profile: small (~2.5MB), medium (~10MB), large (~40MB), xl (~120MB)")
+    p.add_argument("--auto-grow", action="store_true",
+                   default=os.environ.get("AUTO_GROW", "1").lower() in ("1", "true", "yes"),
+                   help="Auto-upgrade memory profile when 85%% full (default: enabled)")
+    p.add_argument("--no-auto-grow", dest="auto_grow", action="store_false")
+    p.add_argument("--memory", default=os.environ.get("MEMORY_PATH", str(_default_memory_path())),
+                   help="Path to persistent .wmem file (default: ~/.wavememory/mem.wmem)")
+    p.add_argument("--isolate-chats", default=os.environ.get("ISOLATE_CHATS", "shared"),
+                   choices=("shared", "auto"),
+                   help="Chat isolation: 'shared' (one memory across chats; use /c/<name>/v1 for projects) or 'auto' (isolate per conversation)")
+    args = p.parse_args()
+
+    if str(args.context).lower() == "auto":
+        detected = detect_upstream_context(args.upstream, api_key=args.api_key)
+        ctx_limit = detected if detected is not None else 8192
+        ctx_src = "auto-detected" if detected is not None else "default fallback"
+    else:
+        ctx_limit = max(512, int(args.context))
+        ctx_src = "manual"
+
+    save_path = Path(args.memory).expanduser() if args.memory else None
+    if save_path and save_path.exists():
+        mem = HolographicMemory.load(save_path)
+        mem.auto_grow = bool(args.auto_grow)
+    else:
+        mem = HolographicMemory(size=args.size, auto_grow=bool(args.auto_grow))
+
+    ctx = SleepContextManager(memory=mem, context_limit=ctx_limit)
+    srv = ThreadingHTTPServer(
+        (args.host, args.port),
+        make_handler(ctx, args.upstream, args.model, args.api_key, save_path, isolate_chats=args.isolate_chats),
+    )
+    print(
+        f"WaveMemory proxy listening on http://{args.host}:{args.port}/v1 -> {args.upstream}\n"
+        f"  context={ctx_limit} tokens ({ctx_src}, fresh window={ctx.max_window_tokens}) | "
+        f"memory={mem.size} ({mem.stats()['memory_kb']/1024:.1f} MB, auto_grow={mem.auto_grow}) | "
+        f"chats={args.isolate_chats} | file={save_path}"
+    )
+    srv.serve_forever()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

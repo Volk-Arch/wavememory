@@ -1,0 +1,186 @@
+# WaveMemory
+
+[English](README.md) | [Русский](README.ru.md)
+
+**Holographic associative memory for edge RAG & local LLMs: directional (`A → B ≠ B → A`), `O(1)` memory footprint, 10 MB RAM, NumPy + SciPy only.**
+
+Drop-in OpenAI-compatible proxy for **LM Studio / Ollama / vLLM** that turns any fixed context window into persistent long-term memory via automatic **Sleep-on-Overflow** consolidation — change one `base_url` and forget about truncated context.
+
+---
+
+## Verified Numbers (`python -m wavememory.bench`)
+
+- **20 / 20 (100%)** forward directional recall, **0 / 20 (0%)** false reverse matches (100 causal pairs).
+- **~19 ms** per query on CPU, **10 MB RAM** (`medium` profile), **0 GPU / 0 vector DB**.
+- **Sleep consolidation (2×8h):** 39 / 40 one-off noise items pruned automatically while important/repeated facts survive.
+- **Live LM Studio test (`qwen/qwen3-8b`, minimal `1024`-token context):** auto-detected `1024` tokens, survived 39 messages (>2× context overflow) with SSE streaming and automatic sleep, recalled **3 / 3** evicted facts both before and after proxy restart in an empty chat.
+
+> **Honest boundary:** For billions of documents, FAISS / HNSW is faster and more accurate. WaveMemory is built for **edge & local LLMs**: directional links, `O(1)` fixed footprint, zero external database, and sleep-based forgetting of noise.
+
+---
+
+## Installation
+
+```bash
+# From PyPI (once published)
+pip install wavememory
+
+# Or from source
+git clone https://github.com/<you>/wavememory.git
+cd wavememory
+pip install .
+
+# Verify installation
+python -m wavememory.bench
+# or: wavememory-bench
+```
+
+Requirements: Python `>= 3.10`, `numpy >= 1.24`, `scipy >= 1.10`. No PyTorch, no CUDA, no vector DB.
+
+---
+
+## Quick Start (3 steps, 2 minutes)
+
+Already running **LM Studio** (`http://127.0.0.1:1234/v1`) or **Ollama** (`http://127.0.0.1:11434/v1`)?
+
+```bash
+# 1. Start WaveMemory proxy (auto-detects your model's context limit)
+wavememory-proxy --port 1235 --upstream http://127.0.0.1:1234/v1
+# (or: python -m wavememory.proxy --port 1235 --upstream http://127.0.0.1:1234/v1)
+```
+
+**2. Change `base_url`** in your client (Open WebUI, Cline, Continue, ChatBox, OpenAI SDK) to `http://127.0.0.1:1235/v1`.
+
+**3. Verify with `curl`:**
+```bash
+curl http://127.0.0.1:1235/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -d '{"messages":[{"role":"user","content":"Remember: project Aurora-9 deadline is Friday."}]}'
+```
+
+The proxy preserves your client's `system` prompt, transparently streams SSE (`stream: true`), forwards `/v1/models` and CORS, and consolidates older turns automatically when the window approaches `--context`.
+
+---
+
+## Full CLI & Environment Reference (`wavememory-proxy`)
+
+| Flag | Env var | Default | Description |
+|---|---|---|---|
+| `--host` | `HOST` | `127.0.0.1` | Bind address (`0.0.0.0` for LAN / Docker) |
+| `--port` | `PORT` | `1235` | Proxy listening port |
+| `--upstream` | `UPSTREAM` | `http://127.0.0.1:1234/v1` | Upstream OpenAI-compatible server (LM Studio, Ollama, vLLM, OpenAI) |
+| `--model` | `MODEL` | `""` *(client's)* | Default model ID if a client omits `model` |
+| `--api-key` | `API_KEY` | `lm-studio` | Upstream Bearer token (client `Authorization` takes precedence) |
+| `--context` | `CONTEXT` | `auto` | Context window in tokens or `auto` (detects from LM Studio / Ollama / vLLM; fallback `8192`). Fresh tail uses ~48%; older turns overflow into WaveMemory. |
+| `--size` | `MEMORY_SIZE` | `medium` | Initial memory profile: `small`, `medium`, `large`, `xl` |
+| `--auto-grow` / `--no-auto-grow` | `AUTO_GROW` | `1` *(on)* | Auto-upgrade profile (`small → medium → large → xl`) at 85% capacity without losing items |
+| `--memory` | `MEMORY_PATH` | `~/.wavememory/mem.wmem` | Path to persistent `.wmem` file (saved asynchronously) |
+| `--isolate-chats` | `ISOLATE_CHATS` | `shared` | `shared` (one memory across chats) or `auto` (per-conversation isolation) |
+
+### Memory Profiles (`--size`)
+
+| Profile | Fixed RAM | Capacity | Best for |
+|---|---:|---:|---|
+| `small` | ~2.5 MB | ~1 000 items | Edge / Raspberry Pi |
+| `medium` *(default)* | ~10 MB | ~4 000 items | Laptop / daily assistant |
+| `large` | ~40 MB | ~16 000 items | Multi-month personal memory |
+| `xl` | ~120 MB | ~48 000 items | Large codebases / team agent |
+
+### Isolating memory per chat / project
+- **Shared across chats (default):** one assistant remembers you in every new chat (`http://127.0.0.1:1235/v1`).
+- **Per-project URL (zero client changes):** point different projects/agents to `http://127.0.0.1:1235/c/work/v1` vs `http://127.0.0.1:1235/c/home/v1` (or send header `X-WaveMemory-Chat: work`) — isolated from each other while still reading `global` facts.
+- **Automatic per-chat (`--isolate-chats auto`):** isolates each conversation thread automatically by its first user message (or OpenAI `user` field).
+
+---
+
+## HTTP Control Endpoints (Proxy)
+
+| Method & Path | Body | Description |
+|---|---|---|
+| `GET /health` or `GET /stats` | — | Current window, item count, RAM footprint, sleep cycles, profile |
+| `GET /v1/models` | — | Transparently forwarded to `--upstream` |
+| `POST /v1/chat/completions` | Standard OpenAI JSON (`stream` supported) | Injects recalled memory and consolidates overflow |
+| `POST /c/<chat>/v1/chat/completions` | Standard OpenAI JSON | Same, isolated to namespace `<chat>` (+ `global`) |
+| `POST /sleep` | `{"hours": 8.0}` | Triggers manual sleep consolidation and noise pruning |
+| `POST /resize` | `{"size": "large"}` or `{"n_units": 8192, "k_bonds": 64}` | Resizes memory live without losing stored items |
+
+---
+
+## Python SDK
+
+### 1. Standalone Directional Edge RAG (`HolographicMemory`)
+```python
+from wavememory import HolographicMemory
+
+mem = HolographicMemory(
+    size="medium",     # "small" | "medium" | "large" | "xl"
+    auto_grow=True,    # auto-upgrade profile at 85% capacity
+    seed=42,
+)
+
+# Directional causal links: A -> B != B -> A
+mem.remember_pair("low tide in the bay", "flat boats glide over shallow water")
+print(mem.predict_next("low tide in the bay", ["flat boats glide over shallow water"]))
+
+# Role-aware episodes with optional namespace isolation
+mem.add("Important: project Aurora-9 deadline is Friday", salience=1.8, namespace="work")
+mem.add("My name is Alex", salience=1.8, namespace="global")
+
+# Sleep consolidation (prunes one-off noise, retains repeated/important facts)
+mem.sleep(hours=8.0, prune_threshold=0.25)
+
+print(mem.recall("when is Aurora-9 deadline?", top_k=5, namespace="work"))
+
+# Resize & persist
+mem.resize("large")
+mem.save("assistant.wmem")
+mem = HolographicMemory.load("assistant.wmem")
+```
+
+### 2. Context Manager & Drop-in Chat (`SleepContextManager`, `EndlessChat`)
+```python
+from wavememory import EndlessChat, HolographicMemory, SleepContextManager
+
+ctx = SleepContextManager(
+    memory=HolographicMemory(size="medium", auto_grow=True),
+    context_limit=8192,            # total model context window
+    max_window_tokens=None,        # defaults to ~48% of context_limit
+    keep_recent_turns=6,           # minimum exact recent messages kept
+    sleep_pressure_threshold=24.0, # auto-sleep trigger threshold
+    recall_top_k=5,                # max deduplicated memories injected
+)
+
+chat = EndlessChat(base_url="http://127.0.0.1:1234/v1", model="qwen/qwen3-8b", context_manager=ctx)
+res = chat.ask("What is my project deadline?")
+print(res["reply"], res["stats"])
+```
+
+---
+
+## Docker
+
+```bash
+docker build -t wavememory .
+docker run -p 1235:1235 -v wavememory_data:/data \
+  -e UPSTREAM=http://host.docker.internal:1234/v1 \
+  -e CONTEXT=auto \
+  -e MEMORY_SIZE=medium \
+  -e ISOLATE_CHATS=shared \
+  wavememory
+```
+
+---
+
+## Examples (`examples/`)
+
+- `examples/rag_basic.py` — directional pairs, role binding, and sleep consolidation.
+- `examples/sleep_overflow.py` — `SleepContextManager` overflow demo.
+- `examples/proxy_lmstudio.py` — `EndlessChat` client for LM Studio / Ollama.
+- `examples/live_lmstudio_cycle.py` — full live cycle against LM Studio (`ctx=1024`, SSE streaming, overflow, restart).
+
+---
+
+## License
+
+Apache License 2.0 — Copyright 2026 Igor Kriusov. See [`LICENSE`](LICENSE) and [`NOTICE`](NOTICE).
+

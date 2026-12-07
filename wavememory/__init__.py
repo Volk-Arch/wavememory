@@ -1,0 +1,19 @@
+# Copyright 2026 Igor Kriusov
+# Licensed under the Apache License, Version 2.0 (the "License").
+"""WaveMemory — лёгкая голографическая ассоциативная память O(1) и Sleep-on-Overflow для локальных LLM / edge-агентов.
+
+Основные компоненты:
+  - `HolographicMemory` — направленная ассоциативная память на 10D золотом квазикристалле Z[τ]¹⁰
+    с 5-ступенчатой консолидацией Benna–Fusi (`sleep`), ролевым фазовым binding (субъект ≠ объект)
+    и 0 внешними базами/векторными индексами.
+  - `SleepContextManager` — менеджер «вечного контекста» (`Sleep-on-Overflow`): свежий хвост держится
+    в точном окне LLM, а вытесняемые реплики сворачиваются в `HolographicMemory` и консолидируются сном.
+  - `EndlessChat` — drop-in клиент для любого OpenAI-совместимого сервера (LM Studio / Ollama / vLLM / OpenAI).
+"""
+from __future__ import annotations
+
+from .engine import MEMORY_PROFILES, HolographicMemory
+from .sleep_context import EndlessChat, SleepContextManager
+
+__all__ = ["HolographicMemory", "MEMORY_PROFILES", "SleepContextManager", "EndlessChat"]
+__version__ = "0.1.0"

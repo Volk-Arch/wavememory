@@ -1,0 +1,296 @@
+# Copyright 2026 Igor Kriusov
+# Licensed under the Apache License, Version 2.0 (the "License").
+"""Sleep-on-Overflow менеджер контекста + drop-in клиент для локальных LLM (LM Studio / Ollama / OpenAI)."""
+from __future__ import annotations
+
+import json
+import re
+import urllib.request
+from typing import Any
+
+from .engine import HolographicMemory
+
+_IMPORTANT_MARKERS = re.compile(
+    r"\b(запомни|важно|пароль|ключ|проект|зовут|правило|всегда|никогда|дедлайн|адрес|remember|important|always|never|rule|deadline)\b",
+    re.IGNORECASE,
+)
+
+
+def estimate_tokens(text: Any) -> int:
+    """Точная быстрая оценка числа токенов для BPE (ASCII ~3.6 симв/токен, кириллица/CJK ~1.5 симв/токен)."""
+    if isinstance(text, list):
+        text = " ".join(p.get("text", "") for p in text if isinstance(p, dict))
+    s = str(text or "")
+    if not s:
+        return 1
+    ascii_cnt = sum(1 for ch in s if ord(ch) < 128)
+    non_ascii = len(s) - ascii_cnt
+    return max(1, int(ascii_cnt / 3.6 + non_ascii / 1.5 + 0.99))
+
+
+def _msg_text(msg: dict[str, Any]) -> str:
+    c = msg.get("content", "")
+    if isinstance(c, list):
+        return " ".join(p.get("text", "") for p in c if isinstance(p, dict)).strip()
+    return str(c or "").strip()
+
+
+def detect_upstream_context(upstream: str, api_key: str = "", timeout: float = 3.0) -> int | None:
+    """Автоматически определяет размер контекстного окна модели у LM Studio / Ollama / vLLM / OpenAI.
+    Возвращает число токенов (напр. 8192, 32768) или None, если сервер не сообщает метаданные."""
+    up = upstream.rstrip("/")
+    headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
+    # 1) LM Studio / vLLM / OpenAI-compatible: GET /v1/models (и LM Studio /api/v0/models)
+    root = up[:-3] if up.endswith("/v1") else up
+    for url in (f"{root}/api/v0/models", f"{up}/models"):
+        try:
+            req = urllib.request.Request(url, headers=headers, method="GET")
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+            for item in (data.get("data") or data.get("models") or []):
+                if not isinstance(item, dict):
+                    continue
+                for key in ("loaded_context_length", "max_context_length", "context_length", "max_model_len", "n_ctx"):
+                    v = item.get(key)
+                    if isinstance(v, (int, float)) and int(v) >= 512:
+                        return int(v)
+        except Exception:
+            pass
+    # 2) Ollama: GET /api/ps -> POST /api/show
+    try:
+        with urllib.request.urlopen(f"{root}/api/ps", timeout=timeout) as resp:
+            ps = json.loads(resp.read().decode("utf-8"))
+        models = ps.get("models") or []
+        if models and isinstance(models[0], dict):
+            v = models[0].get("context_length")
+            if isinstance(v, (int, float)) and int(v) >= 512:
+                return int(v)
+            mname = models[0].get("name") or models[0].get("model")
+            if mname:
+                req = urllib.request.Request(
+                    f"{root}/api/show",
+                    data=json.dumps({"name": mname}).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req, timeout=timeout) as r2:
+                    info = json.loads(r2.read().decode("utf-8"))
+                mi = info.get("model_info") or {}
+                for k, v in mi.items():
+                    if k.endswith(".context_length") and isinstance(v, (int, float)) and int(v) >= 512:
+                        return int(v)
+    except Exception:
+        pass
+    return None
+
+
+class SleepContextManager:
+    """Менеджер бесконечного диалога (Sleep-on-Overflow): точное свежее окно + 10D голографическая память O(1)."""
+
+    def __init__(
+        self,
+        memory: HolographicMemory | None = None,
+        system_prompt: str = "You are a helpful assistant with long-term memory. Use facts from [Long-Term Memory] when relevant.",
+        context_limit: int = 8192,
+        max_window_tokens: int | None = None,
+        keep_recent_turns: int = 6,
+        sleep_pressure_threshold: float = 24.0,
+        recall_top_k: int = 5,
+    ):
+        self.memory = memory if memory is not None else HolographicMemory()
+        self.system_prompt = str(system_prompt)
+        self.context_limit = max(256, int(context_limit))
+        # По умолчанию держим ~48% окна модели под точный свежий KV-хвост — остальное идёт на
+        # системный промпт, блок [Long-Term Memory] и генерацию ответа (защищает от OOM/обрезки на 1024 ctx!).
+        self.max_window_tokens = (
+            max(128, int(max_window_tokens)) if max_window_tokens is not None
+            else max(192, int(self.context_limit * 0.48))
+        )
+        self.keep_recent_turns = int(keep_recent_turns)
+        self.sleep_pressure_threshold = float(sleep_pressure_threshold)
+        self.recall_top_k = int(recall_top_k)
+        self.window: list[dict[str, str]] = []
+        self._seen_fingerprints: set[str] = set()
+        self.evicted_count = 0
+        self.auto_sleeps = 0
+
+    def window_tokens(self) -> int:
+        return sum(estimate_tokens(m.get("content", "")) + 4 for m in self.window)
+
+    def push(self, role: str, content: str, salience: float | None = None) -> dict[str, Any]:
+        """Добавляет реплику в свежее окно; при переполнении вытесняет старые в кристалл (+ авто-сон)."""
+        content = (content or "").strip()
+        if not content:
+            return {"evicted": 0, "slept": False}
+        self.window.append({"role": str(role), "content": content})
+        sal = (1.6 if _IMPORTANT_MARKERS.search(content) else 1.0) if salience is None else float(salience)
+        if sal > 1.2:
+            self.memory.add(f"[{role}] {content}", role=role, salience=sal)
+
+        evicted = 0
+        while self.window_tokens() > self.max_window_tokens and len(self.window) > self.keep_recent_turns:
+            old = self.window.pop(0)
+            old_text = old.get("content", "").strip()
+            if old_text:
+                old_sal = 1.6 if _IMPORTANT_MARKERS.search(old_text) else 1.0
+                self.memory.add(f"[{old['role']}] {old_text}", role=old["role"], salience=old_sal)
+                evicted += 1
+                self.evicted_count += 1
+
+        slept = False
+        if self.memory._pressure >= self.sleep_pressure_threshold:
+            self.memory.sleep(hours=8.0)
+            self.auto_sleeps += 1
+            slept = True
+        return {"evicted": evicted, "slept": slept, "window_tokens": self.window_tokens()}
+
+    def build_messages(self, user_query: str) -> tuple[list[dict[str, str]], list[dict[str, Any]]]:
+        """Собирает messages для LLM: `[system + волновые воспоминания] + [свежее окно]`."""
+        recalled = self.memory.recall(user_query, top_k=self.recall_top_k)
+        sys_text = self.system_prompt
+        if recalled:
+            mem_lines = "\n".join(f"- {r['text']} (score={r['score']})" for r in recalled)
+            sys_text = f"{sys_text}\n\n[Долговременная память WaveMemory]:\n{mem_lines}"
+        msgs = [{"role": "system", "content": sys_text}]
+        msgs.extend(self.window)
+        if not self.window or self.window[-1].get("content") != user_query:
+            msgs.append({"role": "user", "content": user_query})
+        return msgs, recalled
+
+    def _archive_message(self, role: str, content: str, salience: float | None = None, namespace: str = "default") -> bool:
+        """Архивирует сообщение в голографическую память без дублирования в пределах `namespace`."""
+        text = (content or "").strip()
+        if not text:
+            return False
+        ns = str(namespace or "default")
+        fp = f"{ns}:{role}:{text}"
+        if fp in self._seen_fingerprints:
+            return False
+        self._seen_fingerprints.add(fp)
+        sal = (1.6 if _IMPORTANT_MARKERS.search(text) else 1.0) if salience is None else float(salience)
+        self.memory.add(f"[{role}] {text}", role=role, salience=sal, namespace=ns)
+        self.evicted_count += 1
+        return True
+
+    def _maybe_sleep(self) -> bool:
+        if self.memory._pressure >= self.sleep_pressure_threshold:
+            self.memory.sleep(hours=8.0)
+            self.auto_sleeps += 1
+            return True
+        return False
+
+    def prepare_messages(
+        self,
+        client_messages: list[dict[str, Any]],
+        namespace: str | None = None,
+        include_global: bool = True,
+    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, Any]]:
+        """Прозрачный режим для прокси (OpenAI-клиенты шлют всю историю + свой system prompt целиком):
+          1. Сохраняет исходный `system` prompt клиента.
+          2. Изолирует память по чатам (`namespace` — по URL `/c/<chat>/v1`, заголовку `X-WaveMemory-Chat`,
+             либо по `user` полю; при `namespace=None` — единая общая память `global`).
+          3. При переполнении `max_window_tokens` сворачивает старый префикс в `HolographicMemory` (+ авто-сон).
+          4. Дописывает дедуплицированный блок `[Long-Term Memory]` по резонансу с последним запросом."""
+        ns_store = str(namespace) if namespace else "global"
+        sys_msgs = [dict(m) for m in client_messages if m.get("role") == "system"]
+        conv = [dict(m) for m in client_messages if m.get("role") != "system"]
+        if not conv:
+            return list(client_messages), [], {"evicted": 0, "slept": False, "namespace": ns_store}
+
+        for m in conv:
+            txt = _msg_text(m)
+            if txt and _IMPORTANT_MARKERS.search(txt):
+                self._archive_message(str(m.get("role", "user")), txt, salience=1.6, namespace=ns_store)
+
+        sys_toks = sum(estimate_tokens(_msg_text(m)) + 4 for m in sys_msgs)
+        budget = max(128, self.max_window_tokens - min(sys_toks, self.max_window_tokens // 3))
+        evicted = 0
+        kept = list(conv)
+        while len(kept) > self.keep_recent_turns and sum(estimate_tokens(_msg_text(m)) + 4 for m in kept) > budget:
+            old = kept.pop(0)
+            if self._archive_message(str(old.get("role", "user")), _msg_text(old), namespace=ns_store):
+                evicted += 1
+        slept = self._maybe_sleep()
+
+        user_query = next((_msg_text(m) for m in reversed(kept) if m.get("role") == "user"), "")
+        kept_texts = {_msg_text(m) for m in kept}
+        raw_rec = (
+            self.memory.recall(
+                user_query,
+                top_k=self.recall_top_k * 3,
+                namespace=namespace,
+                include_global=include_global,
+            )
+            if user_query else []
+        )
+        recalled: list[dict[str, Any]] = []
+        rec_waves: list[Any] = []
+        for r in raw_rec:
+            if any(kt and kt in r["text"] for kt in kept_texts):
+                continue
+            w = self.memory.encode(r["text"], role_weight=0.25)
+            if any(float((w.conj() @ rw).real / self.memory.n) > 0.55 for rw in rec_waves):
+                continue
+            recalled.append(r)
+            rec_waves.append(w)
+            if len(recalled) >= self.recall_top_k:
+                break
+
+        out: list[dict[str, Any]] = []
+        if recalled:
+            mem_block = "\n\n[Long-Term Memory — WaveMemory]:\n" + "\n".join(
+                f"- {r['text']} (score={r['score']})" for r in recalled
+            )
+            if sys_msgs:
+                sys_msgs[0]["content"] = (_msg_text(sys_msgs[0]) + mem_block).strip()
+            else:
+                sys_msgs = [{"role": "system", "content": self.system_prompt + mem_block}]
+        out.extend(sys_msgs)
+        out.extend(kept)
+        return out, recalled, {"evicted": evicted, "slept": slept, "kept_turns": len(kept), "namespace": ns_store, "context_limit": self.context_limit}
+
+    def stats(self) -> dict[str, Any]:
+        return {
+            "context_limit": self.context_limit,
+            "max_window_tokens": self.max_window_tokens,
+            "window_turns": len(self.window),
+            "window_tokens": self.window_tokens(),
+            "evicted_to_memory": self.evicted_count,
+            "auto_sleeps": self.auto_sleeps,
+            **self.memory.stats(),
+        }
+
+
+class EndlessChat:
+    """Drop-in чат поверх любого OpenAI-совместимого API (LM Studio / Ollama / vLLM) с вечной памятью."""
+
+    def __init__(
+        self,
+        base_url: str = "http://127.0.0.1:1234/v1",
+        model: str = "qwen/qwen3-8b",
+        api_key: str = "lm-studio",
+        context_manager: SleepContextManager | None = None,
+        timeout: float = 60.0,
+    ):
+        self.base_url = base_url.rstrip("/")
+        self.model = model
+        self.api_key = api_key
+        self.ctx = context_manager if context_manager is not None else SleepContextManager()
+        self.timeout = float(timeout)
+
+    def ask(self, user_text: str, temperature: float = 0.3, max_tokens: int = 384) -> dict[str, Any]:
+        self.ctx.push("user", user_text)
+        messages, recalled = self.ctx.build_messages(user_text)
+        payload = {"model": self.model, "messages": messages, "temperature": float(temperature), "max_tokens": int(max_tokens)}
+        req = urllib.request.Request(
+            f"{self.base_url}/chat/completions",
+            data=json.dumps(payload).encode("utf-8"),
+            headers={"Content-Type": "application/json", "Authorization": f"Bearer {self.api_key}"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+            body = json.loads(resp.read().decode("utf-8"))
+        reply = body["choices"][0]["message"]["content"]
+        reply_clean = re.sub(r"<think>.*?</think>", "", reply, flags=re.DOTALL).strip()
+        self.ctx.push("assistant", reply_clean)
+        return {"reply": reply_clean, "recalled": recalled, "stats": self.ctx.stats()}
