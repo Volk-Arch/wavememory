@@ -83,6 +83,35 @@ def main() -> int:
     assert any("Alex" in r["text"] for r in rw) and any("Alex" in r["text"] for r in rh)
     print(f"5) Chat isolation (work / home + global) PASS: work={len(rw)} items (no leak), home={len(rh)} items (no leak)")
 
+    # 6) Document chunking with preserved directed chain (chunk[i] -> chunk[i+1], A->B != B->A) + neighbor expansion
+    m_doc = HolographicMemory(size="medium", seed=31)
+    long_doc = (
+        "## Phase 1: Ingest\n"
+        "The telemetry collector receives binary sensor packets on UDP port 9102 and validates CRC32 checksums.\n\n"
+        "## Phase 2: Buffer\n"
+        "Validated frames are placed into a lock-free ring buffer capped at 64 megabytes to absorb burst traffic.\n\n"
+        "## Phase 3: Storage\n"
+        "Every 5 seconds the flusher writes compressed Parquet batches into ClickHouse daily partitions.\n\n"
+        "## Phase 4: Alerting\n"
+        "If packet loss exceeds 0.5 percent for 30 seconds, Alertmanager triggers pager route ops-critical."
+    )
+    chunk_ids = m_doc.add_document(long_doc, source="telemetry_spec.md", chunk_tokens=55, overlap_tokens=10, salience=1.8)
+    assert len(chunk_ids) >= 3
+    by_id = {it.item_id: it.text for it in m_doc._items}
+    c0, c1, c2 = by_id[chunk_ids[0]], by_id[chunk_ids[1]], by_id[chunk_ids[2]]
+    all_chunks = [by_id[cid] for cid in chunk_ids]
+    fwd_c = m_doc.predict_next(c0, all_chunks, top_k=1)
+    rev_c = m_doc.predict_next(c1, all_chunks, top_k=1)
+    assert fwd_c and fwd_c[0][0] == c1 and fwd_c[0][1] > 0.3
+    assert not (rev_c and rev_c[0][0] == c0 and rev_c[0][1] > 0.15)
+    rec_doc = m_doc.recall("lock-free ring buffer 64 megabytes", top_k=1, expand_neighbors=1)
+    assert rec_doc and len(rec_doc[0].get("neighbors", [])) == 3
+    assert "UDP port 9102" in rec_doc[0]["context_text"] and "ClickHouse daily partitions" in rec_doc[0]["context_text"]
+    print(
+        f"6) Document chunking + directed chain PASS: {len(chunk_ids)} chunks, "
+        f"fwd(c0->c1)={fwd_c[0][1]:.3f}, neighbors={len(rec_doc[0]['neighbors'])}"
+    )
+
     _check_proxy()
     print("\nALL WAVEMEMORY CHECKS PASSED!")
     return 0
@@ -147,7 +176,7 @@ def _check_proxy() -> None:
         assert len(fwd_msgs) < len(history)
         prx.shutdown()
         up.shutdown()
-    print(f"5) Proxy (/v1/models + SSE stream + client system + overflow): PASS (sent {len(fwd_msgs)}/{len(history)} msgs, Aurora-9 recalled)")
+    print(f"7) Proxy (/v1/models + SSE stream + client system + overflow): PASS (sent {len(fwd_msgs)}/{len(history)} msgs, Aurora-9 recalled)")
 
 
 if __name__ == "__main__":

@@ -166,6 +166,10 @@ print(mem.predict_next("low tide in the bay", ["flat boats glide over shallow wa
 mem.add("Important: project Aurora-9 deadline is Friday", salience=1.8, namespace="work")
 mem.add("My name is Alex", salience=1.8, namespace="global")
 
+# Long documents / source files: auto-chunked with directed chain chunk[i] -> chunk[i+1]
+ids = mem.add_document(long_source_or_markdown, source="auth/jwt.py", chunk_tokens=220, overlap_tokens=40)
+hits = mem.recall("JWT kid header check", top_k=3, expand_neighbors=1)  # includes adjacent chunks in order
+
 # Sleep consolidation (prunes one-off noise, retains repeated/important facts)
 mem.sleep(hours=8.0, prune_threshold=0.25)
 

@@ -43,9 +43,19 @@ _STOP_WORDS = frozenset({
 
 
 def tokenize(text: str) -> list[str]:
-    """Лёгкая двуязычная токенизация без внешних библиотек (сохраняет числа и ID вроде `сигнал_7`)."""
-    raw = [m.group(0).lower().replace("ё", "е") for m in _TOKEN_RE.finditer(text or "")]
-    return [tok for tok in raw if len(tok) > 1 and tok not in _STOP_WORDS]
+    """Лёгкая двуязычная токенизация без внешних библиотек (сохраняет числа и ID вроде `сигнал_7`,
+    а также индексирует подтокены snake_case идентификаторов вроде `handle_invoice_paid`)."""
+    out: list[str] = []
+    for m in _TOKEN_RE.finditer(text or ""):
+        tok = m.group(0).lower().replace("ё", "е")
+        if len(tok) <= 1 or tok in _STOP_WORDS:
+            continue
+        out.append(tok)
+        if "_" in tok:
+            for sub in tok.split("_"):
+                if len(sub) > 1 and sub not in _STOP_WORDS and sub != tok:
+                    out.append(sub)
+    return out
 
 
 def _stem(tok: str) -> str:
@@ -59,6 +69,139 @@ def _stem(tok: str) -> str:
         if tok[-1] in "аяеиоуыьэюs" and len(tok) >= 4:
             return tok[:-1]
     return tok
+
+
+def estimate_tokens_fast(text: str) -> int:
+    """Быстрая оценка числа BPE-токенов (ASCII ~3.6 симв/токен, кириллица/CJK ~1.5 симв/токен)."""
+    if not text:
+        return 0
+    ascii_cnt = sum(1 for ch in text if ord(ch) < 128)
+    non_ascii = len(text) - ascii_cnt
+    return max(1, int(ascii_cnt / 3.6 + non_ascii / 1.5 + 0.99))
+
+
+_CODE_SPLIT_RE = re.compile(
+    r"(?m)^(?=(?:async\s+def|def|class|function|export\s+(?:async\s+)?function|func|fn|pub\s+fn|interface|struct|#{1,4}\s)\b)"
+)
+_SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?…])\s+|(?<=[.!?…][\"'»”)\]])\s+")
+
+
+def _split_long_unit(text: str, max_tok: int) -> list[str]:
+    """Режет слишком длинный абзац сначала по предложениям, и только сверхдлинные предложения — по словам."""
+    out: list[str] = []
+    for sent in _SENTENCE_SPLIT_RE.split(text):
+        sent = sent.strip()
+        if not sent:
+            continue
+        if estimate_tokens_fast(sent) <= max_tok:
+            out.append(sent)
+        else:
+            words = sent.split()
+            cur: list[str] = []
+            for w in words:
+                cand = " ".join(cur + [w])
+                if cur and estimate_tokens_fast(cand) > max_tok:
+                    out.append(" ".join(cur))
+                    cur = [w]
+                else:
+                    cur.append(w)
+            if cur:
+                out.append(" ".join(cur))
+    return out
+
+
+def chunk_text(
+    text: str,
+    chunk_tokens: int = 220,
+    overlap_tokens: int = 40,
+) -> list[str]:
+    """Разбивает длинный текст (книгу, статью или код) на осмысленные чанки с перекрытием.
+
+    Сохраняет границы глав/функций/классов, абзацев и предложений, не разрывает слова.
+    Если текст уже короче `chunk_tokens`, возвращает `[text.strip()]`.
+    """
+    clean = (text or "").strip()
+    if not clean:
+        return []
+    max_tok = max(48, int(chunk_tokens))
+    ovl_tok = max(0, min(int(overlap_tokens), max_tok // 2))
+    if estimate_tokens_fast(clean) <= max_tok:
+        return [clean]
+
+    # 1) Первичное разбиение: заголовки/главы/функции/классы, затем пустые строки (абзацы)
+    raw_blocks: list[str] = []
+    for part in _CODE_SPLIT_RE.split(clean):
+        part = part.strip()
+        if not part:
+            continue
+        if estimate_tokens_fast(part) <= max_tok:
+            raw_blocks.append(part)
+        else:
+            for para in re.split(r"\n\s*\n", part):
+                para = para.strip()
+                if para:
+                    raw_blocks.append(para)
+
+    # 2) Дробим чересчур длинные блоки по строкам -> предложениям -> словам
+    units: list[str] = []
+    for blk in raw_blocks:
+        if estimate_tokens_fast(blk) <= max_tok:
+            units.append(blk)
+            continue
+        if "\n" in blk:
+            for line in blk.splitlines():
+                line = line.strip()
+                if not line:
+                    continue
+                if estimate_tokens_fast(line) <= max_tok:
+                    units.append(line)
+                else:
+                    units.extend(_split_long_unit(line, max_tok))
+        else:
+            units.extend(_split_long_unit(blk, max_tok))
+
+    # 3) Упаковываем единицы в чанки с аккуратным перекрытием хвоста (не превышающим overlap_tokens)
+    chunks: list[str] = []
+    cur_units: list[str] = []
+    cur_toks = 0
+    for u in units:
+        u_toks = estimate_tokens_fast(u)
+        if cur_units and cur_toks + u_toks > max_tok:
+            chunks.append("\n".join(cur_units))
+            if ovl_tok > 0:
+                tail: list[str] = []
+                tail_toks = 0
+                for prev in reversed(cur_units):
+                    pt = estimate_tokens_fast(prev)
+                    if tail_toks + pt <= ovl_tok:
+                        tail.insert(0, prev)
+                        tail_toks += pt
+                    else:
+                        # Если предыдущий абзац длиннее overlap_tokens — берём только его последние предложения
+                        if not tail:
+                            sents = _split_long_unit(prev, ovl_tok)
+                            for s in reversed(sents):
+                                st = estimate_tokens_fast(s)
+                                if tail_toks + st > ovl_tok:
+                                    break
+                                tail.insert(0, s)
+                                tail_toks += st
+                        break
+                # Не допускаем, чтобы overlap + новый блок превысили лимит чанка
+                if tail and tail_toks + u_toks <= max_tok:
+                    cur_units = tail
+                    cur_toks = tail_toks
+                else:
+                    cur_units = []
+                    cur_toks = 0
+            else:
+                cur_units = []
+                cur_toks = 0
+        cur_units.append(u)
+        cur_toks += u_toks
+    if cur_units:
+        chunks.append("\n".join(cur_units))
+    return chunks
 
 
 @dataclass
@@ -190,6 +333,7 @@ class HolographicMemory:
         salience: float = 1.0,
         meta: dict[str, Any] | None = None,
         namespace: str = "default",
+        link_prev: bool = True,
     ) -> int:
         """Добавляет эпизод/факт в память (в пределах пространства `namespace` — напр. чат/проект/global)."""
         text = (text or "").strip()
@@ -212,11 +356,12 @@ class HolographicMemory:
                     self._bond_write(self.M_assoc, self._assoc_tot, z, z, weight=float(salience))
                     self._pressure += float(salience)
                     return self._items[idx].item_id
-            # Связываем с последним эпизодом ТОГО ЖЕ namespace
-            for prev_i in range(len(self._items) - 1, -1, -1):
-                if (self._items[prev_i].meta or {}).get("ns", "default") == ns:
-                    self._bond_write(self.M_dir, self._dir_tot, self._waves[prev_i], z, weight=0.6 * float(salience))
-                    break
+            # Связываем с последним эпизодом ТОГО ЖЕ namespace (если включено link_prev)
+            if link_prev:
+                for prev_i in range(len(self._items) - 1, -1, -1):
+                    if (self._items[prev_i].meta or {}).get("ns", "default") == ns:
+                        self._bond_write(self.M_dir, self._dir_tot, self._waves[prev_i], z, weight=0.6 * float(salience))
+                        break
         self._bond_write(self.M_assoc, self._assoc_tot, z, z, weight=float(salience))
         item_meta = dict(meta) if meta else {}
         item_meta["ns"] = ns
@@ -231,6 +376,105 @@ class HolographicMemory:
             if nxt is not None:
                 self.resize(size=nxt)
         return item.item_id
+
+    def add_document(
+        self,
+        text: str,
+        source: str = "doc",
+        role: str = "doc",
+        salience: float = 1.4,
+        namespace: str = "default",
+        chunk_tokens: int = 220,
+        overlap_tokens: int = 40,
+        meta: dict[str, Any] | None = None,
+        add_header: bool = True,
+    ) -> list[int]:
+        """Нарезает длинный документ/код на связные чанки с направленной цепью `chunk[i] -> chunk[i+1]`.
+
+        Сохраняет:
+          - направленную связь `chunk[i] -> chunk[i+1]` в `M_dir` (`A -> B != B -> A`) строго внутри документа;
+          - ссылки `doc_id`, `chunk`, `total_chunks`, `prev_id`, `next_id` в `meta` для `get_neighbors()`.
+        """
+        parts = chunk_text(text, chunk_tokens=chunk_tokens, overlap_tokens=overlap_tokens)
+        if not parts:
+            return []
+        doc_hash = hashlib.blake2b(f"{source}:{parts[0][:120]}:{len(parts)}".encode("utf-8"), digest_size=6).hexdigest()
+        doc_id = f"{source}#{doc_hash}"
+        total = len(parts)
+        ids: list[int] = []
+        prev_idx: int | None = None
+        for ci, part in enumerate(parts):
+            if add_header and total > 1:
+                chunk_body = f"[{source} #{ci + 1}/{total}]\n{part}"
+            elif add_header and source and source != "doc" and not part.startswith("["):
+                chunk_body = f"[{source}] {part}"
+            else:
+                chunk_body = part
+            c_meta = dict(meta) if meta else {}
+            c_meta.update({
+                "source": source,
+                "doc_id": doc_id,
+                "chunk": ci,
+                "total_chunks": total,
+                "prev_id": ids[-1] if ids else None,
+                "next_id": None,
+            })
+            item_id = self.add(
+                chunk_body,
+                role=role,
+                salience=salience,
+                meta=c_meta,
+                namespace=namespace,
+                link_prev=False,
+            )
+            if item_id < 0:
+                continue
+            cur_idx = next((i for i in range(len(self._items) - 1, -1, -1) if self._items[i].item_id == item_id), None)
+            if prev_idx is not None and cur_idx is not None and cur_idx != prev_idx:
+                prev_it = self._items[prev_idx]
+                cur_it = self._items[cur_idx]
+                self.remember_pair(prev_it.text, cur_it.text, weight=float(salience))
+                if prev_it.meta is not None:
+                    prev_it.meta["next_id"] = item_id
+                if cur_it.meta is not None:
+                    cur_it.meta["prev_id"] = prev_it.item_id
+            ids.append(item_id)
+            prev_idx = cur_idx
+        return ids
+
+    def get_neighbors(self, item_id: int, before: int = 1, after: int = 1) -> list[dict[str, Any]]:
+        """Возвращает связную цепочку соседних чанков `prev ... -> item -> ... next` в порядке документа."""
+        by_id = {it.item_id: (idx, it) for idx, it in enumerate(self._items)}
+        if item_id not in by_id:
+            return []
+        chain: list[int] = [int(item_id)]
+        cur = int(item_id)
+        for _ in range(max(0, int(before))):
+            pid = (by_id[cur][1].meta or {}).get("prev_id")
+            if pid is None or pid not in by_id or pid in chain:
+                break
+            chain.insert(0, int(pid))
+            cur = int(pid)
+        cur = int(item_id)
+        for _ in range(max(0, int(after))):
+            nid = (by_id[cur][1].meta or {}).get("next_id")
+            if nid is None or nid not in by_id or nid in chain:
+                break
+            chain.append(int(nid))
+            cur = int(nid)
+        out: list[dict[str, Any]] = []
+        for cid in chain:
+            idx, it = by_id[cid]
+            out.append({
+                "id": it.item_id,
+                "text": it.text,
+                "role": it.role,
+                "hits": it.hits,
+                "strength": round(float(self._strengths[idx]), 3),
+                "namespace": (it.meta or {}).get("ns", "default"),
+                "meta": it.meta,
+            })
+        return out
 
     def _next_profile(self) -> str | None:
         order = ("small", "medium", "large", "xl")
@@ -277,15 +521,24 @@ class HolographicMemory:
 
         # Мягко переиндексируем все живые эпизоды на новую (более ёмкую) решётку с сохранением порядка и силы!
         self._waves = []
-        prev_z = None
+        by_id_new: dict[int, tuple[MemoryItem, np.ndarray, float]] = {}
+        prev_by_ns: dict[str, tuple[MemoryItem, np.ndarray]] = {}
         for it, st in zip(old_items, old_strengths):
             z = self.encode(it.text)
             w = max(0.2, float(st))
-            if prev_z is not None:
-                self._bond_write(self.M_dir, self._dir_tot, prev_z, z, weight=0.6 * w)
+            ns = (it.meta or {}).get("ns", "default")
+            pid = (it.meta or {}).get("prev_id")
+            if pid is not None and pid in by_id_new:
+                prev_it, _, _ = by_id_new[pid]
+                self.remember_pair(prev_it.text, it.text, weight=w)
+            elif pid is None and not (it.meta or {}).get("doc_id"):
+                prev_ns = prev_by_ns.get(ns)
+                if prev_ns is not None:
+                    self._bond_write(self.M_dir, self._dir_tot, prev_ns[1], z, weight=0.6 * w)
             self._bond_write(self.M_assoc, self._assoc_tot, z, z, weight=w)
             self._waves.append(z)
-            prev_z = z
+            by_id_new[it.item_id] = (it, z, w)
+            prev_by_ns[ns] = (it, z)
         return self.stats()
 
     def recall(
@@ -296,8 +549,13 @@ class HolographicMemory:
         include_directed: bool = True,
         namespace: str | None = None,
         include_global: bool = True,
+        expand_neighbors: int = 0,
     ) -> list[dict[str, Any]]:
-        """Волновое ассоциативное + направленное припоминание (с опциональной изоляцией по `namespace` / чату)."""
+        """Волновое ассоциативное + направленное припоминание (с опциональной изоляцией по `namespace` / чату).
+
+        Если `expand_neighbors > 0`, к каждому найденному чанку документа автоматически подклеивается
+        связный контекст (до `expand_neighbors` соседних чанков до и после него) в порядке документа.
+        """
         if not self._items:
             return []
         q_sem = self.encode(query, role_weight=0.25)
@@ -321,19 +579,25 @@ class HolographicMemory:
             mask = np.asarray([(it.meta or {}).get("ns", "default") in allowed for it in self._items], dtype=bool)
             score = np.where(mask, score, -1.0)
         order = np.argsort(-score)[: int(top_k)]
+        exp_n = max(0, int(expand_neighbors))
         out = []
         for idx in order.tolist():
             s_val = float(score[idx])
             if s_val < float(min_score):
                 continue
             it = self._items[idx]
-            out.append({
+            row = {
                 "id": it.item_id, "text": it.text, "role": it.role,
                 "score": round(s_val, 4), "hits": it.hits,
                 "strength": round(float(self._strengths[idx]), 3),
                 "namespace": (it.meta or {}).get("ns", "default"),
                 "meta": it.meta,
-            })
+            }
+            if exp_n > 0 and (it.meta or {}).get("doc_id"):
+                chain = self.get_neighbors(it.item_id, before=exp_n, after=exp_n)
+                row["neighbors"] = chain
+                row["context_text"] = "\n---\n".join(c["text"] for c in chain)
+            out.append(row)
         return out
 
     def sleep(self, hours: float = 8.0, prune_threshold: float = 0.25) -> dict[str, Any]:

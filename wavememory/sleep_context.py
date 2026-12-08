@@ -96,6 +96,7 @@ class SleepContextManager:
         keep_recent_turns: int = 6,
         sleep_pressure_threshold: float = 24.0,
         recall_top_k: int = 5,
+        auto_chunk_tokens: int = 280,
     ):
         self.memory = memory if memory is not None else HolographicMemory()
         self.system_prompt = str(system_prompt)
@@ -109,6 +110,7 @@ class SleepContextManager:
         self.keep_recent_turns = int(keep_recent_turns)
         self.sleep_pressure_threshold = float(sleep_pressure_threshold)
         self.recall_top_k = int(recall_top_k)
+        self.auto_chunk_tokens = max(80, int(auto_chunk_tokens))
         self.window: list[dict[str, str]] = []
         self._seen_fingerprints: set[str] = set()
         self.evicted_count = 0
@@ -116,6 +118,23 @@ class SleepContextManager:
 
     def window_tokens(self) -> int:
         return sum(estimate_tokens(m.get("content", "")) + 4 for m in self.window)
+
+    def _store_episode(self, role: str, text: str, salience: float, namespace: str = "default") -> int:
+        """Сохраняет реплику в память; если это длинный документ/лог/файл (> auto_chunk_tokens),
+        автоматически режет его на направленную цепь чанков `chunk[i] -> chunk[i+1]`."""
+        if estimate_tokens(text) > self.auto_chunk_tokens:
+            ids = self.memory.add_document(
+                text,
+                source=f"{role}",
+                role=role,
+                salience=salience,
+                namespace=namespace,
+                chunk_tokens=min(220, self.auto_chunk_tokens),
+                overlap_tokens=36,
+            )
+            return len(ids)
+        self.memory.add(f"[{role}] {text}", role=role, salience=salience, namespace=namespace)
+        return 1
 
     def push(self, role: str, content: str, salience: float | None = None) -> dict[str, Any]:
         """Добавляет реплику в свежее окно; при переполнении вытесняет старые в кристалл (+ авто-сон)."""
@@ -125,7 +144,7 @@ class SleepContextManager:
         self.window.append({"role": str(role), "content": content})
         sal = (1.6 if _IMPORTANT_MARKERS.search(content) else 1.0) if salience is None else float(salience)
         if sal > 1.2:
-            self.memory.add(f"[{role}] {content}", role=role, salience=sal)
+            self._store_episode(role, content, salience=sal)
 
         evicted = 0
         while self.window_tokens() > self.max_window_tokens and len(self.window) > self.keep_recent_turns:
@@ -133,7 +152,7 @@ class SleepContextManager:
             old_text = old.get("content", "").strip()
             if old_text:
                 old_sal = 1.6 if _IMPORTANT_MARKERS.search(old_text) else 1.0
-                self.memory.add(f"[{old['role']}] {old_text}", role=old["role"], salience=old_sal)
+                self._store_episode(old["role"], old_text, salience=old_sal)
                 evicted += 1
                 self.evicted_count += 1
 
@@ -168,7 +187,7 @@ class SleepContextManager:
             return False
         self._seen_fingerprints.add(fp)
         sal = (1.6 if _IMPORTANT_MARKERS.search(text) else 1.0) if salience is None else float(salience)
-        self.memory.add(f"[{role}] {text}", role=role, salience=sal, namespace=ns)
+        self._store_episode(role, text, salience=sal, namespace=ns)
         self.evicted_count += 1
         return True
 

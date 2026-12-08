@@ -213,31 +213,50 @@ def main() -> None:
         print(f"Forward  (symptom -> fix): {fwd[0][0]!r} (score={fwd[0][1]:.3f})")
         print(f"Reverse  (fix -> symptom): {rev[0][0]!r} (score={rev[0][1]:.3f})  <-- near zero!")
 
-        # 6. Chunking insight: function chunk vs 1 giant raw file
-        section("6. Why function-level chunks beat dumping a giant raw file")
-        demo_chunked = HolographicMemory(size="small")
-        for ch in CODE_CHUNKS:
-            demo_chunked.add(f"[{ch['file']}:{ch['lines']}] {ch['summary']}\n{ch['code']}")
-
-        demo_monolith = HolographicMemory(size="small")
-        giant_blob = "\n\n".join(c["code"] for c in CODE_CHUNKS) + "\n" + "\n".join(
-            f"# filler utility function {i}\ndef util_{i}(x): return x + {i}" for i in range(80)
+        # 6. Built-in add_document(): automatic chunking with preserved directed chain + neighbors
+        section("6. Built-in add_document(): auto-chunking with directed chain (chunk[i] -> chunk[i+1])")
+        giant_file = "\n\n".join(
+            f"# {c['summary']}\n{c['code']}" for c in CODE_CHUNKS
+        ) + "\n\n" + "\n".join(
+            f"# filler utility {i}\ndef util_{i}(x): return x + {i}" for i in range(60)
         )
-        demo_monolith.add(giant_blob)
+        demo_doc = HolographicMemory(size="medium")
+        doc_ids = demo_doc.add_document(
+            giant_file,
+            source="services/monolith.py",
+            chunk_tokens=140,
+            overlap_tokens=25,
+            salience=1.8,
+        )
+        demo_monolith = HolographicMemory(size="medium")
+        demo_monolith.add(giant_file)
 
         q_code = "Redis idempotency key stripe invoice paid webhook"
-        r_chunk = demo_chunked.recall(q_code, top_k=1)
+        r_doc = demo_doc.recall(q_code, top_k=1, expand_neighbors=1)
         r_mono = demo_monolith.recall(q_code, top_k=1)
+
+        by_id = {it.item_id: it.text for it in demo_doc._items}
+        c0, c1 = by_id[doc_ids[0]], by_id[doc_ids[1]]
+        all_texts = [by_id[cid] for cid in doc_ids]
+        fwd_chain = demo_doc.predict_next(c0, all_texts, top_k=1)
+        rev_chain = demo_doc.predict_next(c1, [c0], top_k=1)
+
         print(f"Query: {q_code!r}")
         print(
-            f"  Function chunk: score={r_chunk[0]['score']:.4f} | "
-            f"returned {estimate_tokens(r_chunk[0]['text'])} tokens ({r_chunk[0]['text'].splitlines()[0]})"
+            f"  add_document() ({len(doc_ids)} linked chunks): score={r_doc[0]['score']:.4f} | "
+            f"chunk={r_doc[0]['meta']['chunk'] + 1}/{r_doc[0]['meta']['total_chunks']} | "
+            f"returned {estimate_tokens(r_doc[0]['text'])} tokens | "
+            f"expanded neighbors={len(r_doc[0].get('neighbors', []))}"
+        )
+        print(
+            f"  Directed chain integrity: chunk[0]->chunk[1]={fwd_chain[0][1]:.3f} | "
+            f"reverse chunk[1]->chunk[0]={rev_chain[0][1]:.3f} (direction preserved!)"
         )
         mono_score = r_mono[0]["score"] if r_mono else 0.0
         mono_toks = estimate_tokens(r_mono[0]["text"]) if r_mono else 0
         print(
-            f"  Monolith file:  score={mono_score:.4f} | "
-            f"returned {mono_toks} tokens (signal diluted across 80 unrelated functions)"
+            f"  Raw unchunked monolith: score={mono_score:.4f} | "
+            f"returned {mono_toks} tokens (signal diluted across 60 unrelated functions)"
         )
 
     print(f"\nDone in {(time.perf_counter() - t0_all):.2f}s.")

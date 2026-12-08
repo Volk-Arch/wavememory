@@ -170,6 +170,10 @@ print(mem.predict_next("отлив в бухте", ["плоские лодки �
 mem.add("Важно: проект Аврора-9, дедлайн в пятницу", salience=1.8, namespace="work")
 mem.add("Меня зовут Алекс", salience=1.8, namespace="global")
 
+# Длинные документы и файлы кода: авто-чанкинг с направленной цепью chunk[i] -> chunk[i+1]
+ids = mem.add_document(long_source_or_markdown, source="auth/jwt.py", chunk_tokens=220, overlap_tokens=40)
+hits = mem.recall("проверка kid заголовка JWT", top_k=3, expand_neighbors=1)  # подтягивает соседние чанки по порядку
+
 # Сон (вычищает однократный шум, закрепляет важное и повторённое)
 mem.sleep(hours=8.0, prune_threshold=0.25)
 

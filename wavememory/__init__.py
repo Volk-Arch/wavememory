@@ -12,8 +12,8 @@
 """
 from __future__ import annotations
 
-from .engine import MEMORY_PROFILES, HolographicMemory
+from .engine import MEMORY_PROFILES, HolographicMemory, chunk_text
 from .sleep_context import EndlessChat, SleepContextManager
 
-__all__ = ["HolographicMemory", "MEMORY_PROFILES", "SleepContextManager", "EndlessChat"]
+__all__ = ["HolographicMemory", "MEMORY_PROFILES", "SleepContextManager", "EndlessChat", "chunk_text"]
 __version__ = "0.1.0"
