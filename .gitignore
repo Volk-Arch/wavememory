@@ -28,3 +28,8 @@ docs/
 Thumbs.db
 *.log
 *.tmp
+
+# Experiments / private reference (not part of the public package)
+experiments/
+core.py
+que.txt
