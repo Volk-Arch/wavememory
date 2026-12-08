@@ -109,9 +109,9 @@ curl http://127.0.0.1:1235/v1/chat/completions \
 | `--upstream` | `UPSTREAM` | `http://127.0.0.1:1234/v1` | OpenAI-совместимый сервер (LM Studio, Ollama, vLLM, OpenAI) |
 | `--model` | `MODEL` | `""` *(из клиента)* | Модель по умолчанию, если клиент не передал `model` |
 | `--api-key` | `API_KEY` | `lm-studio` | Bearer-токен для upstream (заголовок клиента имеет приоритет) |
-| `--context` | `CONTEXT` | `auto` | Контекст модели в токенах или `auto` (определяется у LM Studio / Ollama / vLLM; фолбэк `8192`). Под свежий хвост держится ~48%, старое уходит в WaveMemory. |
+| `--context` | `CONTEXT` | `auto` | Контекст модели в токенах или `auto` (определяется у LM Studio / Ollama / vLLM; фолбэк `8192`). Под свежий хвост по умолчанию идёт около половины окна (`max_window_tokens` в SDK), старое уходит в WaveMemory. |
 | `--size` | `MEMORY_SIZE` | `medium` | Начальный профиль памяти: `small`, `medium`, `large`, `xl` |
-| `--auto-grow` / `--no-auto-grow` | `AUTO_GROW` | `1` *(вкл)* | Авто-повышение профиля (`small → medium → large → xl`) при 85% заполнении без потери данных |
+| `--auto-grow` / `--no-auto-grow` | `AUTO_GROW` | `1` *(вкл)* | Авто-повышение профиля (`small → medium → large → xl`) при заполнении около 85% ёмкости (встроенный порог запаса) без потери данных |
 | `--memory` | `MEMORY_PATH` | `~/.wavememory/mem.wmem` | Файл памяти `.wmem` (асинхронное сохранение в фоне) |
 | `--isolate-chats` | `ISOLATE_CHATS` | `shared` | `shared` (единая память) или `auto` (авто-изоляция каждой ветки чата) |
 
@@ -218,7 +218,10 @@ docker run -p 1235:1235 -v wavememory_data:/data \
 ## Примеры (`examples/`)
 
 - `examples/rag_basic.py` — направленные пары, ролевой binding и сон.
-- `examples/sleep_overflow.py` — демонстрация `SleepContextManager` при переполнении.
+- `examples/sleep_overflow.py` — компактная демонстрация `SleepContextManager` при переполнении.
+- `examples/long_dialog_showcase.py` — реалистичный диалог на 50 шагов в узком окне 2048 токенов (таблица экономии токенов, вытеснения, циклы сна и подъём фактов 40-шаговой давности).
+- `examples/coding_agent_memory.py` — память кодинг-агента: целые чанки кода с `file:lines`, изоляция по git-веткам, направленные правила `симптом → фикс`, чистка CI-логов во сне, перезапуск из `.wmem` и сравнение чанков с монолитным файлом.
+- `examples/multi_agent_workflow.py` — команда агентов (Архитектор → Кодер → Ревьюер) на одной 10 МБ памяти: общие спецификации в `global`, приватные черновики по `namespace` и направленные правила ревью.
 - `examples/proxy_lmstudio.py` — клиент `EndlessChat` для LM Studio / Ollama.
 - `examples/live_lmstudio_cycle.py` — полный живой цикл на реальном LM Studio (`ctx=1024`, SSE, переполнение, рестарт).
 

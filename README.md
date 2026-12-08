@@ -109,9 +109,9 @@ Want to test live long-term memory right away without configuring any GUI client
 | `--upstream` | `UPSTREAM` | `http://127.0.0.1:1234/v1` | Upstream OpenAI-compatible server (LM Studio, Ollama, vLLM, OpenAI) |
 | `--model` | `MODEL` | `""` *(client's)* | Default model ID if a client omits `model` |
 | `--api-key` | `API_KEY` | `lm-studio` | Upstream Bearer token (client `Authorization` takes precedence) |
-| `--context` | `CONTEXT` | `auto` | Context window in tokens or `auto` (detects from LM Studio / Ollama / vLLM; fallback `8192`). Fresh tail uses ~48%; older turns overflow into WaveMemory. |
+| `--context` | `CONTEXT` | `auto` | Context window in tokens or `auto` (detects from LM Studio / Ollama / vLLM; fallback `8192`). Fresh tail defaults to ~half of the window (`max_window_tokens` in SDK); older turns overflow into WaveMemory. |
 | `--size` | `MEMORY_SIZE` | `medium` | Initial memory profile: `small`, `medium`, `large`, `xl` |
-| `--auto-grow` / `--no-auto-grow` | `AUTO_GROW` | `1` *(on)* | Auto-upgrade profile (`small → medium → large → xl`) at 85% capacity without losing items |
+| `--auto-grow` / `--no-auto-grow` | `AUTO_GROW` | `1` *(on)* | Auto-upgrade profile (`small → medium → large → xl`) when nearing ~85% capacity (built-in headroom threshold) without losing items |
 | `--memory` | `MEMORY_PATH` | `~/.wavememory/mem.wmem` | Path to persistent `.wmem` file (saved asynchronously) |
 | `--isolate-chats` | `ISOLATE_CHATS` | `shared` | `shared` (one memory across chats) or `auto` (per-conversation isolation) |
 
@@ -214,7 +214,10 @@ docker run -p 1235:1235 -v wavememory_data:/data \
 ## Examples (`examples/`)
 
 - `examples/rag_basic.py` — directional pairs, role binding, and sleep consolidation.
-- `examples/sleep_overflow.py` — `SleepContextManager` overflow demo.
+- `examples/sleep_overflow.py` — minimal `SleepContextManager` overflow demo.
+- `examples/long_dialog_showcase.py` — realistic 50-turn developer conversation under a tight 2048-token window (shows token savings, evictions, auto-sleep cycles, and recall of 40-turn-old facts).
+- `examples/coding_agent_memory.py` — coding agent memory with full function-level code chunks (`file:lines` metadata), branch isolation, directional `symptom -> fix` lookup, CI-log sleep pruning, `.wmem` reload, and chunked vs monolith file comparison.
+- `examples/multi_agent_workflow.py` — Architect → Coder → Reviewer team sharing one 10 MB crystal (`global` specs & handoffs + private per-agent namespaces + directional security rules).
 - `examples/proxy_lmstudio.py` — `EndlessChat` client for LM Studio / Ollama.
 - `examples/live_lmstudio_cycle.py` — full live cycle against LM Studio (`ctx=1024`, SSE streaming, overflow, restart).
 
