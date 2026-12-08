@@ -331,6 +331,35 @@ class HolographicMemory:
         scored.sort(key=lambda kv: -kv[1])
         return scored[: int(top_k)]
 
+    def predict_next_confident(
+        self,
+        cause: str,
+        candidates: list[str],
+        threshold: float = 0.5,
+        top_k: int = 3,
+    ) -> dict[str, Any]:
+        """`predict_next` с уверенностью и отказом (selective prediction).
+
+        Уверенность — нормированный зазор `norm = (top1 - top2) / top1` (интерферометрическая
+        видность кристалла): большой зазор = сигнал торчит над шумом = «уверен». При
+        `norm < threshold` возвращает `abstain=True` и `answer=None` («не уверен»).
+        Порог 0.5 универсален по размерам: на замерах даёт ~100% точность отвеченного
+        при покрытии ~0.5 (уникальные токены и реальный текст, профили small…xl).
+        """
+        top = self.predict_next(cause, candidates, top_k=max(2, int(top_k)))
+        if not top:
+            return {"answer": None, "confidence": 0.0, "abstain": True, "top": []}
+        s1 = float(top[0][1])
+        s2 = float(top[1][1]) if len(top) > 1 else 0.0
+        norm = (s1 - s2) / s1 if s1 > 1e-9 else 0.0
+        abstain = norm < float(threshold)
+        return {
+            "answer": None if abstain else top[0][0],
+            "confidence": round(norm, 4),
+            "abstain": abstain,
+            "top": [(c, round(float(s), 4)) for c, s in top[: int(top_k)]],
+        }
+
     def add(
         self,
         text: str,
