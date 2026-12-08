@@ -177,15 +177,20 @@ def chunk_text(
                         tail.insert(0, prev)
                         tail_toks += pt
                     else:
-                        # Если предыдущий абзац длиннее overlap_tokens — берём только его последние предложения
+                        # Если предыдущий абзац длиннее overlap_tokens — берём только его последние ЦЕЛЫЕ предложения
+                        # (не рубим отдельное предложение пополам на обрывки фраз)
                         if not tail:
-                            sents = _split_long_unit(prev, ovl_tok)
-                            for s in reversed(sents):
-                                st = estimate_tokens_fast(s)
-                                if tail_toks + st > ovl_tok:
-                                    break
-                                tail.insert(0, s)
-                                tail_toks += st
+                            sents = [s.strip() for s in _SENTENCE_SPLIT_RE.split(prev) if s.strip()]
+                            if len(sents) > 1:
+                                for s in reversed(sents):
+                                    st = estimate_tokens_fast(s)
+                                    if tail_toks + st > ovl_tok:
+                                        break
+                                    tail.insert(0, s)
+                                    tail_toks += st
+                            elif len(sents) == 1 and pt <= max_tok // 2:
+                                tail.insert(0, prev)
+                                tail_toks += pt
                         break
                 # Не допускаем, чтобы overlap + новый блок превысили лимит чанка
                 if tail and tail_toks + u_toks <= max_tok:
