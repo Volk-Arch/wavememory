@@ -362,6 +362,34 @@ class HolographicMemory:
         comb = alpha * z_sem + (1.0 - alpha) * z_lex
         return (comb / np.maximum(np.abs(comb), 1e-12)).astype(np.complex64)
 
+    def _compose_query(self, positive: list[str], negative: list[str]) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        """Композиционный запрос: волна = Σ encode(positive) − Σ encode(negative).
+
+        Нативная линейность суперпозиции: аналогия `a−b+c→d` — частный случай. Эмбеддер и
+        семантическая/ролевая волны компонуются линейно (та же алгебра, что и recall).
+        """
+        pos = [str(t) for t in positive if t and str(t).strip()]
+        neg = [str(t) for t in negative if t and str(t).strip()]
+
+        def gnorm(x):
+            return x / max(float(np.linalg.norm(x)), 1e-9)
+
+        zero_e = np.zeros(self.embedder.dim, dtype=np.float32)
+        e = sum((self._embed_one(t, is_query=True) for t in pos), zero_e.copy())
+        e -= sum((self._embed_one(t, is_query=True) for t in neg), zero_e.copy())
+        q_emb = gnorm(e).astype(np.float32)
+
+        def comb(role_weight):
+            z = sum((self.encode(t, role_weight=role_weight, is_query=True) for t in pos), np.zeros(self.n, dtype=np.complex64))
+            z -= sum((self.encode(t, role_weight=role_weight, is_query=True) for t in neg), np.zeros(self.n, dtype=np.complex64))
+            return gnorm(z).astype(np.complex64)
+
+        q_sem, q_role = comb(0.25), comb(0.65)
+        zl = sum((self._lexical_wave(t, role_weight=0.75) for t in pos), np.zeros(self.n, dtype=np.complex64))
+        zl -= sum((self._lexical_wave(t, role_weight=0.75) for t in neg), np.zeros(self.n, dtype=np.complex64))
+        q_lex_role = gnorm(zl).astype(np.complex64)
+        return q_emb, q_sem, q_role, q_lex_role
+
     def _bond_write(self, stack: np.ndarray, tot: np.ndarray, src: np.ndarray, dst: np.ndarray, weight: float = 1.0) -> None:
         u = self.lat.hop(src)
         delta = (np.conj(u[self.lat.nbr]) * (dst * float(weight))[:, None]).astype(np.complex64)
@@ -655,25 +683,35 @@ class HolographicMemory:
 
     def recall(
         self,
-        query: str,
+        query: str = "",
         top_k: int = 5,
         min_score: float = 0.08,
         include_directed: bool = True,
         namespace: str | None = None,
         include_global: bool = True,
         expand_neighbors: int = 0,
+        positive: list[str] | None = None,
+        negative: list[str] | None = None,
     ) -> list[dict[str, Any]]:
         """Волновое ассоциативное + направленное припоминание (с опциональной изоляцией по `namespace` / чату).
 
         Если `expand_neighbors > 0`, к каждому найденному чанку документа автоматически подклеивается
         связный контекст (до `expand_neighbors` соседних чанков до и после него) в порядке документа.
+
+        Композиционный запрос (нативная линейность): `positive`/`negative` термы компонуются в волну
+        запроса `Σ encode(positive) − Σ encode(negative)`. Аналогия `a−b+c→d` — частный случай:
+        `recall(positive=["король","женщина"], negative=["мужчина"])`. Не отдельный механизм — та же
+        линейная алгебра, что и обычный recall.
         """
         if not self._items:
             return []
-        q_emb = self._embed_one(query, is_query=True)
-        q_sem = self.encode(query, role_weight=0.25, is_query=True, emb=q_emb)
-        q_role = self.encode(query, role_weight=0.65, is_query=True, emb=q_emb)
-        q_lex_role = self._lexical_wave(query, role_weight=0.75)
+        if positive or negative:
+            q_emb, q_sem, q_role, q_lex_role = self._compose_query(positive or [], negative or [])
+        else:
+            q_emb = self._embed_one(query, is_query=True)
+            q_sem = self.encode(query, role_weight=0.25, is_query=True, emb=q_emb)
+            q_role = self.encode(query, role_weight=0.65, is_query=True, emb=q_emb)
+            q_lex_role = self._lexical_wave(query, role_weight=0.75)
         W = np.stack(self._waves, axis=0)
         WR = np.stack(self._role_waves, axis=0)
         E = np.stack(self._embs, axis=0)
@@ -694,6 +732,11 @@ class HolographicMemory:
         strength = np.asarray(self._strengths, dtype=np.float32)
         boost = np.minimum(1.35, 0.75 + 0.20 * np.log1p(np.maximum(strength, 0.0)))
         score = (sc_direct + 0.35 * np.maximum(0.0, sc_assoc) + 0.25 * sc_dir) * boost
+        if positive or negative:
+            # композиция ищет остаток (аналогию d), а не сами термы запроса a/b/c
+            qterms = {str(t).strip().lower() for t in (positive or []) + (negative or []) if t}
+            qmask = np.asarray([it.text.strip().lower() in qterms for it in self._items], dtype=bool)
+            score = np.where(qmask, -1.0, score)
         if namespace is not None:
             allowed = {str(namespace)} | ({"global"} if include_global else set())
             mask = np.asarray([(it.meta or {}).get("ns", "default") in allowed for it in self._items], dtype=bool)
