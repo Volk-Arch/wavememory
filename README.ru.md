@@ -121,6 +121,8 @@ curl http://127.0.0.1:1235/v1/chat/completions \
 | `--visibility-gate` | `VISIBILITY_GATE` | `0.0` *(выкл)* | Опциональный порог видности по `top-2` логитам в `(0, 1)` (напр. `0.95`) для Adaptive RAG: пропускает память при уверенном ответе (`V_min = 1 - exp(-(z1 - z2))`), подключает WaveMemory при сомнении (без `stream`) |
 | `--fallback-upstream` | `FALLBACK_UPSTREAM` | `""` | Опциональный URL более сильной модели для эскалации, если `V_min` остаётся ниже порога после памяти |
 | `--fallback-model` | `FALLBACK_MODEL` | `""` | Опциональный ID более сильной модели для эскалации при провале `V_min` |
+| `--compose-relational` | `COMPOSE_RELATIONAL` | `0` *(выкл)* | Раскладывать реляционные вопросы («X, но для Y») в композиционный `recall(positive, negative)` через chat-модель — нативная аналогия, без отдельного вызова |
+| `--compose-model` | `COMPOSE_MODEL` | `""` *(авто)* | ID chat-модели для `--compose-relational` (автодетект загруженной chat-модели, если не задан) |
 
 ### Профили размера памяти (`--size`)
 
@@ -191,6 +193,12 @@ mem.sleep(hours=8.0, prune_threshold=0.25)
 
 # Поиск по перефразировкам работает даже без общих слов!
 print(mem.recall("когда сдача нашего главного релиза?", top_k=5, namespace="work"))
+
+# Композиционный recall — нативная линейность, аналогия как частный случай (не отдельная функция):
+# волна запроса = sum(encode(positive)) - sum(encode(negative)); термы запроса исключаются из выдачи.
+print(mem.recall(positive=["king", "woman"], negative=["man"], top_k=3))   # -> queen
+# В прокси включите --compose-relational: chat-модель сама раскладывает вопросы «X, но для Y»
+# в positive/negative — без отдельного вызова со стороны пользователя.
 
 # Масштабирование и сохранение (переиндексация из кэша эмбеддингов без повторных запросов!)
 mem.resize("large")

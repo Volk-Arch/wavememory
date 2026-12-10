@@ -121,6 +121,8 @@ Want to test live long-term memory right away without configuring any GUI client
 | `--visibility-gate` | `VISIBILITY_GATE` | `0.0` *(off)* | Optional top-2 logit visibility threshold in `(0, 1)` (e.g. `0.95`) for Adaptive RAG: skips memory injection when `V_min = 1 - exp(-(z1 - z2))` is confident, triggers WaveMemory when uncertain (non-streaming) |
 | `--fallback-upstream` | `FALLBACK_UPSTREAM` | `""` | Optional stronger upstream URL when visibility stays below `--visibility-gate` even after memory recall |
 | `--fallback-model` | `FALLBACK_MODEL` | `""` | Optional stronger model ID to escalate to when visibility stays below `--visibility-gate` |
+| `--compose-relational` | `COMPOSE_RELATIONAL` | `0` *(off)* | Decompose relational questions («X but for Y») into compositional `recall(positive, negative)` via the chat model — native analogy, no separate call |
+| `--compose-model` | `COMPOSE_MODEL` | `""` *(auto)* | Chat model ID for `--compose-relational` (auto-detects a loaded chat model if omitted) |
 
 ### Memory Profiles (`--size`)
 
@@ -187,6 +189,12 @@ mem.sleep(hours=8.0, prune_threshold=0.25)
 
 # Paraphrase recall works even without shared keywords!
 print(mem.recall("when is our main release due?", top_k=5, namespace="work"))
+
+# Compositional recall — native linearity, analogy is a special case (not a separate function):
+# query wave = sum(encode(positive)) - sum(encode(negative)); query terms are excluded from results.
+print(mem.recall(positive=["king", "woman"], negative=["man"], top_k=3))   # -> queen
+# In the proxy, enable --compose-relational: the chat model decomposes "X but for Y" questions
+# into positive/negative automatically — no separate call from the user.
 
 # Resize & persist (re-indexes from cached embeddings — zero extra embedder calls!)
 mem.resize("large")

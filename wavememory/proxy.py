@@ -21,6 +21,56 @@ from .visibility import response_visibility
 
 _CHAT_PATH_RE = re.compile(r"^/c/([^/]+)(/.*)$")
 
+_RELATIONAL_DECOMPOSE_PROMPT = (
+    "You are the retrieval layer of WaveMemory. If the user question is RELATIONAL "
+    "('X but for Y', 'like X only Y', 'X for Y instead of Z'), decompose it into a composition: "
+    "positive = [terms to keep], negative = [terms to remove/replace]. "
+    "Use the language of the stored concepts (often English); translate the terms if needed. "
+    "Do NOT write any reasoning or thinking — reply with ONLY the JSON object, nothing else. "
+    'Format: {"positive": [...], "negative": [...]}. '
+    'If the question is ordinary (not relational), reply {"query": "<the question>"}. '
+    'Examples: "король, но для женщин" -> {"positive": ["king", "woman"], "negative": ["man"]}; '
+    '"как Paris, только Германия" -> {"positive": ["paris", "germany"], "negative": ["france"]}; '
+    '"принц, но девочка" -> {"positive": ["prince", "girl"], "negative": ["boy"]}; '
+    '"столица Японии" -> {"query": "столица Японии"}.'
+)
+
+
+def make_llm_decomposer(upstream: str, model: str, api_key: str = "lm-studio", timeout: float = 20.0):
+    """Разложитель реляционных запросов в композицию через chat-модель upstream (для --compose-relational)."""
+    up = upstream.rstrip("/")
+    url = f"{up}/chat/completions"
+    headers = {"Content-Type": "application/json"}
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
+
+    def decompose(query: str):
+        payload = {
+            "model": model,
+            "messages": [
+                {"role": "system", "content": _RELATIONAL_DECOMPOSE_PROMPT},
+                {"role": "user", "content": query + "\n/no_think"},
+            ],
+            "temperature": 0.0,
+            "max_tokens": 600,
+        }
+        req = urllib.request.Request(url, data=json.dumps(payload).encode("utf-8"), headers=headers, method="POST")
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            body = json.loads(resp.read().decode("utf-8"))
+        text = body["choices"][0]["message"]["content"]
+        m = re.search(r"\{.*\}", text, re.DOTALL)
+        if not m:
+            return None
+        try:
+            d = json.loads(m.group(0))
+        except Exception:
+            return None
+        if isinstance(d, dict) and (d.get("positive") or d.get("negative")):
+            return d
+        return None
+
+    return decompose
+
 
 def _default_memory_path() -> Path:
     return Path.home() / ".wavememory" / "mem.wmem"
@@ -399,6 +449,11 @@ def main() -> int:
                    help="Embedding model ID or 'auto' to detect loaded embedding model (required)")
     p.add_argument("--embed-api-key", default=os.environ.get("EMBED_API_KEY", ""),
                    help="API key for --embed-url (defaults to --api-key)")
+    p.add_argument("--compose-relational", action="store_true",
+                   default=os.environ.get("COMPOSE_RELATIONAL", "0") == "1",
+                   help="Decompose relational questions ('X but for Y') into compositional recall via the chat model")
+    p.add_argument("--compose-model", default=os.environ.get("COMPOSE_MODEL", ""),
+                   help="Chat model ID for --compose-relational (auto-detects a loaded chat model if omitted)")
     args = p.parse_args()
 
     if str(args.context).lower() == "auto":
@@ -420,7 +475,43 @@ def main() -> int:
     else:
         mem = HolographicMemory(embedder=embedder, size=args.size, auto_grow=bool(args.auto_grow))
 
-    ctx = SleepContextManager(memory=mem, context_limit=ctx_limit)
+    decomposer = None
+    compose_info = ""
+    if args.compose_relational:
+        cmodel = args.compose_model
+        if not cmodel:
+            try:
+                up = args.upstream.rstrip("/")
+                root = up[:-3] if up.endswith("/v1") else up
+                models = []
+                for murl in (f"{root}/api/v0/models", f"{up}/models"):
+                    try:
+                        hdr = {"Authorization": f"Bearer {args.api_key}"} if args.api_key else {}
+                        with urllib.request.urlopen(urllib.request.Request(murl, headers=hdr), timeout=4.0) as r:
+                            data = json.loads(r.read().decode("utf-8"))
+                        models = data.get("data") or data.get("models") or []
+                        if models:
+                            break
+                    except Exception:
+                        continue
+                for m in models:
+                    if not isinstance(m, dict):
+                        continue
+                    mid = str(m.get("id") or m.get("name") or "")
+                    typ = str(m.get("type", "")).lower()
+                    low = mid.lower()
+                    if mid and typ != "embeddings" and not any(k in low for k in ("embed", "nomic", "bge", "e5", "minilm", "mxbai", "gte")):
+                        cmodel = mid
+                        break
+            except Exception:
+                cmodel = ""
+        if cmodel:
+            decomposer = make_llm_decomposer(args.upstream, cmodel, api_key=args.api_key)
+            compose_info = f" | compose_relational={cmodel}"
+        else:
+            print("WARNING: --compose-relational enabled but no chat model found; pass --compose-model. Composition disabled.")
+
+    ctx = SleepContextManager(memory=mem, context_limit=ctx_limit, relational_decomposer=decomposer)
     srv = ThreadingHTTPServer(
         (args.host, args.port),
         make_handler(
@@ -445,7 +536,7 @@ def main() -> int:
         f"  embedder={embedder.model} (dim={embedder.dim} @ {emb_url})\n"
         f"  context={ctx_limit} tokens ({ctx_src}, fresh window={ctx.max_window_tokens}) | "
         f"memory={mem.size} ({mem.stats()['memory_kb']/1024:.1f} MB, auto_grow={mem.auto_grow}) | "
-        f"chats={args.isolate_chats}{gate_info} | file={save_path}"
+        f"chats={args.isolate_chats}{gate_info}{compose_info} | file={save_path}"
     )
     srv.serve_forever()
     return 0

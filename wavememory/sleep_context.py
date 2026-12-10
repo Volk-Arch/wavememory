@@ -16,6 +16,16 @@ _IMPORTANT_MARKERS = re.compile(
     re.IGNORECASE,
 )
 
+# Маркеры реляционного запроса («X, но для Y», «как X только Y») — кандидаты на композицию.
+_RELATIONAL_HINT = re.compile(
+    r"(\bно\b|\bтолько\b|\bвместо\b|\bдля\b|\bкак\b.{0,40}\bтолько\b|\binstead\b|\bbut for\b|\brather than\b|\bfor\b.{0,30}\binstead\b)",
+    re.IGNORECASE,
+)
+
+
+def _looks_relational(text: str) -> bool:
+    return bool(_RELATIONAL_HINT.search(text or ""))
+
 
 def estimate_tokens(text: Any) -> int:
     """Точная быстрая оценка числа токенов для BPE (ASCII ~3.6 симв/токен, кириллица/CJK ~1.5 симв/токен)."""
@@ -98,10 +108,14 @@ class SleepContextManager:
         sleep_pressure_threshold: float = 24.0,
         recall_top_k: int = 5,
         auto_chunk_tokens: int = 280,
+        relational_decomposer: Any = None,
     ):
         if memory is None:
             raise ValueError("SleepContextManager requires a HolographicMemory instance (with an embedder).")
         self.memory = memory
+        # Опциональный разложитель реляционных запросов в композицию (positive/negative).
+        # Callable: query -> {"positive":[...],"negative":[...]} | {"query":...} | None.
+        self.relational_decomposer = relational_decomposer
         self.system_prompt = str(system_prompt)
         self.context_limit = max(256, int(context_limit))
         # По умолчанию держим ~48% окна модели под точный свежий KV-хвост — остальное идёт на
@@ -237,15 +251,31 @@ class SleepContextManager:
 
         user_query = next((_msg_text(m) for m in reversed(kept) if m.get("role") == "user"), "")
         kept_texts = {_msg_text(m) for m in kept}
-        raw_rec = (
-            self.memory.recall(
-                user_query,
-                top_k=self.recall_top_k * 3,
-                namespace=namespace,
-                include_global=include_global,
-            )
-            if (inject_memory and user_query) else []
-        )
+        raw_rec = []
+        if inject_memory and user_query:
+            comp = None
+            if self.relational_decomposer is not None and _looks_relational(user_query):
+                try:
+                    d = self.relational_decomposer(user_query)
+                    if isinstance(d, dict) and (d.get("positive") or d.get("negative")):
+                        comp = d
+                except Exception:
+                    comp = None
+            if comp:
+                raw_rec = self.memory.recall(
+                    positive=comp.get("positive") or [],
+                    negative=comp.get("negative") or [],
+                    top_k=self.recall_top_k * 3,
+                    namespace=namespace,
+                    include_global=include_global,
+                )
+            else:
+                raw_rec = self.memory.recall(
+                    user_query,
+                    top_k=self.recall_top_k * 3,
+                    namespace=namespace,
+                    include_global=include_global,
+                )
         recalled: list[dict[str, Any]] = []
         rec_waves: list[Any] = []
         for r in raw_rec:
