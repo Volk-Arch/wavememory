@@ -8,6 +8,7 @@ import re
 import urllib.request
 from typing import Any
 
+from .embedder import OpenAIEmbedder
 from .engine import HolographicMemory
 
 _IMPORTANT_MARKERS = re.compile(
@@ -89,7 +90,7 @@ class SleepContextManager:
 
     def __init__(
         self,
-        memory: HolographicMemory | None = None,
+        memory: HolographicMemory,
         system_prompt: str = "You are a helpful assistant with long-term memory. Use facts from [Long-Term Memory] when relevant.",
         context_limit: int = 8192,
         max_window_tokens: int | None = None,
@@ -98,7 +99,9 @@ class SleepContextManager:
         recall_top_k: int = 5,
         auto_chunk_tokens: int = 280,
     ):
-        self.memory = memory if memory is not None else HolographicMemory()
+        if memory is None:
+            raise ValueError("SleepContextManager requires a HolographicMemory instance (with an embedder).")
+        self.memory = memory
         self.system_prompt = str(system_prompt)
         self.context_limit = max(256, int(context_limit))
         # По умолчанию держим ~48% окна модели под точный свежий KV-хвост — остальное идёт на
@@ -248,7 +251,9 @@ class SleepContextManager:
         for r in raw_rec:
             if any(kt and kt in r["text"] for kt in kept_texts):
                 continue
-            w = self.memory.encode(r["text"], role_weight=0.25)
+            # Дедупликация по лексической волне (чтобы не схлопывать разные факты на одном языке
+            # вроде «проект Аврора» и «кот Пиксель» из-за общего языкового смещения эмбеддера!)
+            w = self.memory._lexical_wave(r["text"], role_weight=0.25)
             if any(float((w.conj() @ rw).real / self.memory.n) > 0.55 for rw in rec_waves):
                 continue
             recalled.append(r)
@@ -290,12 +295,18 @@ class EndlessChat:
         model: str = "qwen/qwen3-8b",
         api_key: str = "lm-studio",
         context_manager: SleepContextManager | None = None,
+        embed_url: str | None = None,
+        embed_model: str = "auto",
         timeout: float = 60.0,
     ):
         self.base_url = base_url.rstrip("/")
         self.model = model
         self.api_key = api_key
-        self.ctx = context_manager if context_manager is not None else SleepContextManager()
+        if context_manager is not None:
+            self.ctx = context_manager
+        else:
+            emb = OpenAIEmbedder(base_url=embed_url or self.base_url, model=embed_model, api_key=api_key)
+            self.ctx = SleepContextManager(memory=HolographicMemory(embedder=emb))
         self.timeout = float(timeout)
 
     def ask(self, user_text: str, temperature: float = 0.3, max_tokens: int = 384) -> dict[str, Any]:

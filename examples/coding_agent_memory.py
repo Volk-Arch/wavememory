@@ -12,11 +12,12 @@ Run:
 """
 from __future__ import annotations
 
+import os
 import tempfile
 import time
 from pathlib import Path
 
-from wavememory import HolographicMemory
+from wavememory import HolographicMemory, OpenAIEmbedder
 from wavememory.sleep_context import estimate_tokens
 
 
@@ -161,7 +162,8 @@ def seed_memory(mem: HolographicMemory) -> tuple[int, list[tuple[str, str]]]:
 
 def main() -> None:
     t0_all = time.perf_counter()
-    mem = HolographicMemory(size="medium", auto_grow=True)  # ~10 MB fixed RAM
+    emb = OpenAIEmbedder(os.environ.get("EMBED_URL", "http://127.0.0.1:1234/v1"))
+    mem = HolographicMemory(embedder=emb, size="medium", auto_grow=True)  # ~10 MB fixed RAM
     raw_history_tokens, debug_pairs = seed_memory(mem)
 
     # 2. Automatic sleep consolidation: prune CI noise, keep code & rules
@@ -177,7 +179,7 @@ def main() -> None:
     with tempfile.TemporaryDirectory() as tmp:
         wmem_path = Path(tmp) / "project_agent.wmem"
         disk_bytes = mem.save(wmem_path)
-        reloaded = HolographicMemory.load(wmem_path)
+        reloaded = HolographicMemory.load(wmem_path, embedder=emb)
         print(f"Saved {wmem_path.name}: {disk_bytes / 1024:.1f} KB on disk -> reloaded {reloaded.stats()['items']} items.")
 
         # 4. Agent receives a new bug report in branch feat/oauth-refresh
@@ -220,7 +222,7 @@ def main() -> None:
         ) + "\n\n" + "\n".join(
             f"# filler utility {i}\ndef util_{i}(x): return x + {i}" for i in range(60)
         )
-        demo_doc = HolographicMemory(size="medium")
+        demo_doc = HolographicMemory(embedder=emb, size="medium")
         doc_ids = demo_doc.add_document(
             giant_file,
             source="services/monolith.py",
@@ -228,7 +230,7 @@ def main() -> None:
             overlap_tokens=25,
             salience=1.8,
         )
-        demo_monolith = HolographicMemory(size="medium")
+        demo_monolith = HolographicMemory(embedder=emb, size="medium")
         demo_monolith.add(giant_file)
 
         q_code = "Redis idempotency key stripe invoice paid webhook"

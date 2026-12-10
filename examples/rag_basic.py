@@ -1,7 +1,9 @@
-"""Example 1: Directed O(1) holographic memory for edge RAG (no vector DB, numpy only)."""
-from wavememory import HolographicMemory
+"""Example 1: Directed O(1) semantic holographic memory (LM Studio / Ollama /v1/embeddings or custom embedder)."""
+import os
+from wavememory import HolographicMemory, OpenAIEmbedder
 
-mem = HolographicMemory(size="medium")  # ~10 MB RAM
+emb = OpenAIEmbedder(os.environ.get("EMBED_URL", "http://127.0.0.1:1234/v1"))
+mem = HolographicMemory(embedder=emb, size="medium")  # ~10 MB RAM
 
 # Directional causal links: A -> B != B -> A
 mem.remember_pair("low tide in the bay", "flat boats glide over shallow water")

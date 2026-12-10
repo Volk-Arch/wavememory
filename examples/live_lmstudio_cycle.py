@@ -10,7 +10,7 @@ import urllib.request
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 
-from wavememory import HolographicMemory, SleepContextManager
+from wavememory import HolographicMemory, OpenAIEmbedder, SleepContextManager
 from wavememory.proxy import make_handler
 from wavememory.sleep_context import detect_upstream_context
 
@@ -45,7 +45,8 @@ def main() -> int:
 
     with tempfile.TemporaryDirectory() as td:
         mem_path = Path(td) / "live_cycle.wmem"
-        mem = HolographicMemory(size="small", auto_grow=True)
+        emb = OpenAIEmbedder(UPSTREAM)
+        mem = HolographicMemory(embedder=emb, size="small", auto_grow=True)
         ctx = SleepContextManager(memory=mem, context_limit=detected, keep_recent_turns=4, sleep_pressure_threshold=16.0)
         srv = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(ctx, UPSTREAM, MODEL, "lm-studio", mem_path))
         threading.Thread(target=srv.serve_forever, daemon=True).start()
@@ -99,7 +100,7 @@ def main() -> int:
         time.sleep(0.6)
         srv.shutdown()
         assert mem_path.exists()
-        mem2 = HolographicMemory.load(mem_path)
+        mem2 = HolographicMemory.load(mem_path, embedder=emb)
         ctx2 = SleepContextManager(memory=mem2, context_limit=detected, keep_recent_turns=4)
         srv2 = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(ctx2, UPSTREAM, MODEL, "lm-studio", mem_path))
         threading.Thread(target=srv2.serve_forever, daemon=True).start()

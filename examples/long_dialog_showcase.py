@@ -14,9 +14,10 @@ Run:
 """
 from __future__ import annotations
 
+import os
 import time
 
-from wavememory import HolographicMemory, SleepContextManager
+from wavememory import HolographicMemory, OpenAIEmbedder, SleepContextManager
 from wavememory.sleep_context import estimate_tokens
 
 
@@ -62,7 +63,8 @@ ROUTINE_TOPICS = [
 def main() -> None:
     t0 = time.perf_counter()
     context_limit = 2048
-    mem = HolographicMemory(size="medium", auto_grow=True)
+    emb = OpenAIEmbedder(os.environ.get("EMBED_URL", "http://127.0.0.1:1234/v1"))
+    mem = HolographicMemory(embedder=emb, size="medium", auto_grow=True)
     ctx = SleepContextManager(
         memory=mem,
         system_prompt="You are a senior backend engineer helping build the Helios telemetry platform.",

@@ -1,8 +1,10 @@
 """Example 2: Sleep-on-Overflow context manager (keeps fresh turns exact, consolidates overflow)."""
-from wavememory import HolographicMemory, SleepContextManager
+import os
+from wavememory import HolographicMemory, OpenAIEmbedder, SleepContextManager
 
+emb = OpenAIEmbedder(os.environ.get("EMBED_URL", "http://127.0.0.1:1234/v1"))
 ctx = SleepContextManager(
-    memory=HolographicMemory(size="small", auto_grow=True),
+    memory=HolographicMemory(embedder=emb, size="small", auto_grow=True),
     context_limit=400,  # tiny demo limit to trigger overflow immediately
     keep_recent_turns=4,
 )

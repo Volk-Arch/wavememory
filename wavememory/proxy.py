@@ -14,6 +14,7 @@ import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
+from .embedder import OpenAIEmbedder
 from .engine import MEMORY_PROFILES, HolographicMemory
 from .sleep_context import SleepContextManager, _msg_text, detect_upstream_context
 from .visibility import response_visibility
@@ -392,6 +393,12 @@ def main() -> int:
                    help="Optional stronger upstream URL when visibility stays below --visibility-gate after memory recall")
     p.add_argument("--fallback-model", default=os.environ.get("FALLBACK_MODEL", ""),
                    help="Optional stronger model ID for escalation when visibility stays below --visibility-gate")
+    p.add_argument("--embed-url", default=os.environ.get("EMBED_URL", ""),
+                   help="Embeddings API base URL (defaults to --upstream /v1/embeddings)")
+    p.add_argument("--embed-model", default=os.environ.get("EMBED_MODEL", "auto"),
+                   help="Embedding model ID or 'auto' to detect loaded embedding model (required)")
+    p.add_argument("--embed-api-key", default=os.environ.get("EMBED_API_KEY", ""),
+                   help="API key for --embed-url (defaults to --api-key)")
     args = p.parse_args()
 
     if str(args.context).lower() == "auto":
@@ -402,12 +409,16 @@ def main() -> int:
         ctx_limit = max(512, int(args.context))
         ctx_src = "manual"
 
+    emb_url = args.embed_url or args.upstream
+    emb_key = args.embed_api_key or args.api_key
+    embedder = OpenAIEmbedder(base_url=emb_url, model=args.embed_model, api_key=emb_key)
+
     save_path = Path(args.memory).expanduser() if args.memory else None
     if save_path and save_path.exists():
-        mem = HolographicMemory.load(save_path)
+        mem = HolographicMemory.load(save_path, embedder=embedder)
         mem.auto_grow = bool(args.auto_grow)
     else:
-        mem = HolographicMemory(size=args.size, auto_grow=bool(args.auto_grow))
+        mem = HolographicMemory(embedder=embedder, size=args.size, auto_grow=bool(args.auto_grow))
 
     ctx = SleepContextManager(memory=mem, context_limit=ctx_limit)
     srv = ThreadingHTTPServer(
@@ -431,6 +442,7 @@ def main() -> int:
     )
     print(
         f"WaveMemory proxy listening on http://{args.host}:{args.port}/v1 -> {args.upstream}\n"
+        f"  embedder={embedder.model} (dim={embedder.dim} @ {emb_url})\n"
         f"  context={ctx_limit} tokens ({ctx_src}, fresh window={ctx.max_window_tokens}) | "
         f"memory={mem.size} ({mem.stats()['memory_kb']/1024:.1f} MB, auto_grow={mem.auto_grow}) | "
         f"chats={args.isolate_chats}{gate_info} | file={save_path}"

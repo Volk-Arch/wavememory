@@ -16,6 +16,7 @@ import numpy as np
 from scipy.linalg import expm
 
 from .crystal import CrystalLattice, build_lattice
+from .embedder import Embedder, coerce_embedder
 
 TWO_PI = 2.0 * np.pi
 LADDER = 5
@@ -48,7 +49,10 @@ def tokenize(text: str) -> list[str]:
     out: list[str] = []
     for m in _TOKEN_RE.finditer(text or ""):
         tok = m.group(0).lower().replace("ё", "е")
-        if len(tok) <= 1 or tok in _STOP_WORDS:
+        # Числа и длинные токены не должны отбрасываться: точные ID / номера (0..9) всегда сохраняем!
+        if len(tok) <= 1 and not tok.isdigit():
+            continue
+        if tok in _STOP_WORDS:
             continue
         out.append(tok)
         if "_" in tok:
@@ -220,17 +224,27 @@ class MemoryItem:
 
 
 class HolographicMemory:
-    """Волновая ассоциативная память O(1) на 10D решётке (NumPy + SciPy, 0 GPU / 0 векторных БД)."""
+    """Волновая ассоциативная память O(1) на 10D решётке с обязательным семантическим эмбеддером.
+
+    Единый путь кодирования:
+      1) Семантика из эмбеддера -> мягкая RFF-волна `Z_sem = exp(i * sigma * R @ e)` (понимает перефразировки и синонимы);
+      2) Позиционно-ролевая фаза `Z_role = sum Phi^(pos+1) * z_tok` (различает "кот догнал лису" vs "лиса догнала кота" и точные коды);
+      3) Суперпозиция в фиксированные 10D связи `M_dir` / `M_assoc` (5-ступенчатая лестница сна Benna-Fusi).
+    """
 
     def __init__(
         self,
+        embedder: Any,
         n_units: int | None = None,
         k_bonds: int | None = None,
         seed: int = 42,
         max_items: int | None = None,
         size: str = "medium",
         auto_grow: bool = False,
+        semantic_weight: float = 0.72,
+        rff_sigma: float = 1.0,
     ):
+        self.embedder: Embedder = coerce_embedder(embedder)
         prof = MEMORY_PROFILES.get(str(size).lower(), MEMORY_PROFILES["medium"])
         self.size = str(size).lower() if str(size).lower() in MEMORY_PROFILES else "medium"
         self.n = int(prof[0] if n_units is None else n_units)
@@ -238,6 +252,8 @@ class HolographicMemory:
         self.max_items = int(prof[2] if max_items is None else max_items)
         self.auto_grow = bool(auto_grow)
         self.seed = int(seed)
+        self.semantic_weight = float(np.clip(semantic_weight, 0.0, 1.0))
+        self.rff_sigma = max(0.2, float(rff_sigma))
         self.lat: CrystalLattice = build_lattice(self.n, self.k)
 
         self.M_dir = np.zeros((LADDER, self.n, self.k), dtype=np.complex64)
@@ -246,17 +262,25 @@ class HolographicMemory:
         self._dir_tot = np.zeros((self.n, self.k), dtype=np.complex64)
         self._assoc_tot = np.zeros((self.n, self.k), dtype=np.complex64)
 
-        rng = np.random.default_rng((self.seed * 2654435761 ^ 0x51A7F3) & 0xFFFFFFFF)
-        self._role_phi = np.exp(1j * TWO_PI * rng.random(self.n)).astype(np.complex64)
-        self._role_cache: dict[int, np.ndarray] = {}
-        self._tok_cache: dict[str, np.ndarray] = {}
+        self._init_projections()
 
         self._items: list[MemoryItem] = []
         self._waves: list[np.ndarray] = []
+        self._role_waves: list[np.ndarray] = []
+        self._embs: list[np.ndarray] = []
         self._strengths: list[float] = []
         self._next_id = 1
         self._sleep_cycles = 0
         self._pressure = 0.0
+
+    def _init_projections(self) -> None:
+        rng = np.random.default_rng((self.seed * 2654435761 ^ 0x51A7F3) & 0xFFFFFFFF)
+        self._role_phi = np.exp(1j * TWO_PI * rng.random(self.n)).astype(np.complex64)
+        # Фиксированная случайная RFF-проекция из пространства эмбеддера (D -> N) для мягкого фазового ядра
+        r_rng = np.random.default_rng((self.seed * 1140071481 ^ 0x9E3779B9) & 0xFFFFFFFF)
+        self._rff_R = (r_rng.standard_normal((int(self.embedder.dim), self.n)) * self.rff_sigma).astype(np.float32)
+        self._role_cache: dict[int, np.ndarray] = {}
+        self._tok_cache: dict[str, np.ndarray] = {}
 
     def _token_wave(self, token: str) -> np.ndarray:
         s = _stem(token.lower())
@@ -277,8 +301,23 @@ class HolographicMemory:
             self._role_cache[p] = phi_p
         return wave * phi_p
 
-    def encode(self, text: str, role_weight: float = 0.55) -> np.ndarray:
-        """Кодирует текст в единичную 10D волну: семантическая суперпозиция + ролевой binding `Φ^pos`."""
+    def _embed_one(self, text: str, *, is_query: bool = False) -> np.ndarray:
+        return self.embedder.embed([text], is_query=is_query)[0]
+
+    def _semantic_wave(self, emb: np.ndarray, *, sharp: bool = False) -> np.ndarray:
+        """Переводит единичный семантический вектор эмбеддера в фазовую волну кристалла.
+        - `sharp=False` (ассоциативный поиск): мягкий RFF `exp(i * sigma * R @ e)` сохраняет перефразировки.
+        - `sharp=True` (направленные связи `M_dir`): Dentate Gyrus 2-го порядка `z * roll(z, phi)`
+          убирает общий фон шаблонных пар и делает ключи квази-ортогональными.
+        """
+        z = np.exp(1j * (emb.astype(np.float32) @ self._rff_R)).astype(np.complex64)
+        if sharp:
+            shift = int(round(self.n / 1.618033988749895))
+            z = (z * np.roll(z, shift)).astype(np.complex64)
+        return z
+
+    def _lexical_wave(self, text: str, role_weight: float = 0.55) -> np.ndarray:
+        """Лексико-ролевая волна (точные коды, числа, идентификаторы и позиционный binding `Φ^pos`)."""
         toks = tokenize(text)
         if not toks:
             h = hashlib.blake2b(f"{self.seed}:raw:{text}".encode("utf-8"), digest_size=8).digest()
@@ -297,6 +336,32 @@ class HolographicMemory:
         comb = sw * sem + rw * role
         return (comb / np.maximum(np.abs(comb), 1e-12)).astype(np.complex64)
 
+    def encode(
+        self,
+        text: str,
+        role_weight: float = 0.55,
+        *,
+        is_query: bool = False,
+        emb: np.ndarray | None = None,
+        for_directed: bool = False,
+    ) -> np.ndarray:
+        """Единый путь кодирования: семантическая волна эмбеддера + ролевой binding `Φ^pos`.
+
+        При `for_directed=True` (запись/чтение направленных пар `A -> B` в `M_dir`) используется
+        фазовое связывание (произведение `z_sem_sharp * z_lex`), а не линейная сумма — так
+        при сохранении семантической основы устраняется общий шаблонный фон (`cause_i` vs `cause_j`)
+        и достигается 100% точность направленного переноса при 0% ложных обратных.
+        """
+        vec = self._embed_one(text, is_query=is_query) if emb is None else emb
+        z_lex = self._lexical_wave(text, role_weight=role_weight)
+        if for_directed:
+            z_sem = self._semantic_wave(vec, sharp=True)
+            return (z_sem * z_lex).astype(np.complex64)
+        z_sem = self._semantic_wave(vec, sharp=False)
+        alpha = self.semantic_weight * (1.0 - 0.35 * float(np.clip(role_weight, 0.0, 1.0)))
+        comb = alpha * z_sem + (1.0 - alpha) * z_lex
+        return (comb / np.maximum(np.abs(comb), 1e-12)).astype(np.complex64)
+
     def _bond_write(self, stack: np.ndarray, tot: np.ndarray, src: np.ndarray, dst: np.ndarray, weight: float = 1.0) -> None:
         u = self.lat.hop(src)
         delta = (np.conj(u[self.lat.nbr]) * (dst * float(weight))[:, None]).astype(np.complex64)
@@ -309,8 +374,8 @@ class HolographicMemory:
 
     def remember_pair(self, cause: str, effect: str, weight: float = 1.0) -> None:
         """Записывает направленную связь `cause → effect` в 10D кристалл `M_dir` (`A → B ≠ B → A`!)."""
-        za = self.encode(cause, role_weight=0.65)
-        zb = self.encode(effect, role_weight=0.65)
+        za = self.encode(cause, role_weight=0.65, for_directed=True)
+        zb = self.encode(effect, role_weight=0.65, for_directed=True)
         self._bond_write(self.M_dir, self._dir_tot, za, zb, weight=weight)
         self._pressure += float(weight)
 
@@ -318,14 +383,14 @@ class HolographicMemory:
         """Направленный запрос `cause → ?` через 10D кристалл `M_dir` (обратный `effect → cause` даёт ~0!)."""
         if not candidates:
             return []
-        za = self.encode(cause, role_weight=0.65)
+        za = self.encode(cause, role_weight=0.65, is_query=True, for_directed=True)
         y = self._bond_read(self._dir_tot, za)
         yn = float(np.linalg.norm(y))
         if yn <= 1e-9:
             return []
         scored = []
         for cand in candidates:
-            zb = self.encode(cand, role_weight=0.65)
+            zb = self.encode(cand, role_weight=0.65, for_directed=True)
             sc = float(np.real(np.vdot(zb, y))) / (self.n * max(yn / np.sqrt(self.n), 1e-9))
             scored.append((cand, sc))
         scored.sort(key=lambda kv: -kv[1])
@@ -376,16 +441,22 @@ class HolographicMemory:
         if not text:
             return -1
         ns = str(namespace or "default")
-        z = self.encode(text)
+        emb = self._embed_one(text, is_query=False)
+        z = self.encode(text, is_query=False, emb=emb)
+        z_role_self = self._lexical_wave(text, role_weight=0.75)
         if self._waves:
             W = np.stack(self._waves, axis=0)
             sims = np.real(W.conj() @ z) / self.n
-            # Дедупликация в рамках того же namespace
+            # Дедупликация в рамках того же namespace — проверяем И общую волну, И ролевую волну
+            # (чтобы "cat chases fox" vs "fox chases cat" и "chatter 0" vs "chatter 1" НЕ склеивались!)
             for idx in np.argsort(-sims)[:4].tolist():
-                if float(sims[idx]) <= 0.85:
+                if float(sims[idx]) <= 0.90:
                     break
                 it_ns = (self._items[idx].meta or {}).get("ns", "default")
                 if it_ns == ns:
+                    role_sim = float(np.real(np.vdot(self._role_waves[idx], z_role_self))) / self.n
+                    if role_sim <= 0.92:
+                        continue
                     self._items[idx].hits += 1
                     self._items[idx].salience = max(self._items[idx].salience, float(salience))
                     self._strengths[idx] += float(salience)
@@ -405,6 +476,8 @@ class HolographicMemory:
         self._next_id += 1
         self._items.append(item)
         self._waves.append(z)
+        self._role_waves.append(z_role_self)
+        self._embs.append(emb)
         self._strengths.append(float(salience))
         self._pressure += float(salience)
         if self.auto_grow and len(self._items) >= int(0.85 * self.max_items):
@@ -543,6 +616,7 @@ class HolographicMemory:
             new_m = int(self.max_items if max_items is None else max_items)
 
         old_items = list(self._items)
+        old_embs = list(self._embs)
         old_strengths = list(self._strengths)
         self.n, self.k, self.max_items = new_n, new_k, new_m
         self.lat = build_lattice(self.n, self.k)
@@ -550,17 +624,17 @@ class HolographicMemory:
         self.M_assoc = np.zeros((LADDER, self.n, self.k), dtype=np.complex64)
         self._dir_tot = np.zeros((self.n, self.k), dtype=np.complex64)
         self._assoc_tot = np.zeros((self.n, self.k), dtype=np.complex64)
-        rng = np.random.default_rng((self.seed * 2654435761 ^ 0x51A7F3) & 0xFFFFFFFF)
-        self._role_phi = np.exp(1j * TWO_PI * rng.random(self.n)).astype(np.complex64)
-        self._role_cache.clear()
-        self._tok_cache.clear()
+        self._init_projections()
 
-        # Мягко переиндексируем все живые эпизоды на новую (более ёмкую) решётку с сохранением порядка и силы!
+        # Переиндексируем все живые эпизоды на новую решётку без повторных вызовов эмбеддера!
         self._waves = []
+        self._role_waves = []
+        self._embs = []
         by_id_new: dict[int, tuple[MemoryItem, np.ndarray, float]] = {}
         prev_by_ns: dict[str, tuple[MemoryItem, np.ndarray]] = {}
-        for it, st in zip(old_items, old_strengths):
-            z = self.encode(it.text)
+        for it, emb, st in zip(old_items, old_embs, old_strengths):
+            z = self.encode(it.text, is_query=False, emb=emb)
+            zr = self._lexical_wave(it.text, role_weight=0.75)
             w = max(0.2, float(st))
             ns = (it.meta or {}).get("ns", "default")
             pid = (it.meta or {}).get("prev_id")
@@ -573,6 +647,8 @@ class HolographicMemory:
                     self._bond_write(self.M_dir, self._dir_tot, prev_ns[1], z, weight=0.6 * w)
             self._bond_write(self.M_assoc, self._assoc_tot, z, z, weight=w)
             self._waves.append(z)
+            self._role_waves.append(zr)
+            self._embs.append(emb)
             by_id_new[it.item_id] = (it, z, w)
             prev_by_ns[ns] = (it, z)
         return self.stats()
@@ -594,10 +670,18 @@ class HolographicMemory:
         """
         if not self._items:
             return []
-        q_sem = self.encode(query, role_weight=0.25)
-        q_role = self.encode(query, role_weight=0.65)
+        q_emb = self._embed_one(query, is_query=True)
+        q_sem = self.encode(query, role_weight=0.25, is_query=True, emb=q_emb)
+        q_role = self.encode(query, role_weight=0.65, is_query=True, emb=q_emb)
+        q_lex_role = self._lexical_wave(query, role_weight=0.75)
         W = np.stack(self._waves, axis=0)
-        sc_direct = 0.55 * (np.real(W.conj() @ q_sem) / self.n) + 0.45 * (np.real(W.conj() @ q_role) / self.n)
+        WR = np.stack(self._role_waves, axis=0)
+        E = np.stack(self._embs, axis=0)
+        sc_wave = 0.55 * (np.real(W.conj() @ q_sem) / self.n) + 0.45 * (np.real(W.conj() @ q_role) / self.n)
+        sc_emb = np.maximum(0.0, E @ q_emb)
+        sc_role = np.maximum(0.0, np.real(WR.conj() @ q_lex_role) / self.n)
+        # Единая гибридная оценка: семантика (перефразировки) + 10D волна + ролевой порядок `Φ^pos`
+        sc_direct = 0.40 * sc_wave + 0.35 * sc_emb + 0.25 * sc_role
         y_a = self._bond_read(self._assoc_tot, q_sem)
         ya_n = float(np.linalg.norm(y_a))
         sc_assoc = (np.real(W.conj() @ y_a) / (self.n * max(ya_n / np.sqrt(self.n), 1e-9))) if ya_n > 1e-9 else 0.0
@@ -655,9 +739,9 @@ class HolographicMemory:
         # Устойчивость на 5-ступенчатой лестнице: `keep_fast` — доля воды, уцелевшая в верхних быстрых сосудах
         # после сна (однократный шум за 8 ч почти весь вытекает, а повторённые/важные эпизоды переходят в глубокие сосуды!)
         keep_fast = float(np.clip(phi[0, 0] + phi[1, 0], 0.05, 0.55))
-        kept_items, kept_waves, kept_str = [], [], []
+        kept_items, kept_waves, kept_roles, kept_embs, kept_str = [], [], [], [], []
         pruned = 0
-        for it, zw, st in zip(self._items, self._waves, self._strengths):
+        for it, zw, zr, emb, st in zip(self._items, self._waves, self._role_waves, self._embs, self._strengths):
             # Устойчивость растёт с повторами (hits) и важностью (salience) — аналог консолидации Benna–Fusi
             retention = min(0.95, keep_fast + 0.35 * np.log1p(it.hits - 1) + 0.45 * max(0.0, it.salience - 1.0))
             new_st = float(st) * retention
@@ -666,14 +750,20 @@ class HolographicMemory:
                 continue
             kept_items.append(it)
             kept_waves.append(zw)
+            kept_roles.append(zr)
+            kept_embs.append(emb)
             kept_str.append(new_st)
         if len(kept_items) > self.max_items:
             idx_top = np.argsort(-np.asarray(kept_str))[: self.max_items]
             pruned += len(kept_items) - len(idx_top)
             kept_items = [kept_items[i] for i in idx_top]
             kept_waves = [kept_waves[i] for i in idx_top]
+            kept_roles = [kept_roles[i] for i in idx_top]
+            kept_embs = [kept_embs[i] for i in idx_top]
             kept_str = [kept_str[i] for i in idx_top]
-        self._items, self._waves, self._strengths = kept_items, kept_waves, kept_str
+        self._items, self._waves, self._role_waves, self._embs, self._strengths = (
+            kept_items, kept_waves, kept_roles, kept_embs, kept_str
+        )
         self._sleep_cycles += 1
         self._pressure = 0.0
         return {
@@ -687,17 +777,22 @@ class HolographicMemory:
             "size": self.size, "n_units": self.n, "k_bonds": self.k,
             "items": len(self._items), "max_items": self.max_items,
             "auto_grow": self.auto_grow,
+            "embed_model": getattr(self.embedder, "model", "custom"),
+            "embed_dim": int(self.embedder.dim),
             "sleep_cycles": self._sleep_cycles, "pressure": round(self._pressure, 2),
             "memory_kb": round((self.M_dir.nbytes + self.M_assoc.nbytes) / 1024.0, 1),
         }
 
     def save(self, path: str | Path) -> int:
-        """Сохраняет всю память в компактный ZIP-файл `.wmem` (float16 комплексные связи)."""
+        """Сохраняет всю память в компактный ZIP-файл `.wmem` (float16 комплексные связи + эмбеддинги)."""
         target = Path(path)
         target.parent.mkdir(parents=True, exist_ok=True)
         meta = {
             "size": self.size, "n": self.n, "k": self.k, "seed": self.seed,
             "max_items": self.max_items, "auto_grow": self.auto_grow,
+            "semantic_weight": self.semantic_weight, "rff_sigma": self.rff_sigma,
+            "embed_model": getattr(self.embedder, "model", "custom"),
+            "embed_dim": int(self.embedder.dim),
             "next_id": self._next_id, "sleep_cycles": self._sleep_cycles, "pressure": self._pressure,
             "items": [
                 {"id": it.item_id, "text": it.text, "role": it.role, "salience": it.salience,
@@ -712,32 +807,64 @@ class HolographicMemory:
                 buf = io.BytesIO()
                 np.save(buf, arr.astype(np.float16), allow_pickle=False)
                 zf.writestr(f"{name}.npy", buf.getvalue())
+            emb_arr = np.stack(self._embs, axis=0).astype(np.float16) if self._embs else np.zeros((0, int(self.embedder.dim)), dtype=np.float16)
+            buf = io.BytesIO()
+            np.save(buf, emb_arr, allow_pickle=False)
+            zf.writestr("item_embs.npy", buf.getvalue())
         return int(target.stat().st_size)
 
     @classmethod
-    def load(cls, path: str | Path) -> "HolographicMemory":
-        """Загружает `.wmem` файл и восстанавливает память и эпизоды."""
+    def load(cls, path: str | Path, embedder: Any) -> "HolographicMemory":
+        """Загружает `.wmem` файл и восстанавливает память и эпизоды с привязкой к `embedder`."""
+        emb_obj = coerce_embedder(embedder)
         with zipfile.ZipFile(Path(path), "r") as zf:
             meta = json.loads(zf.read("meta.json").decode("utf-8"))
             inst = cls(
+                embedder=emb_obj,
                 n_units=meta["n"], k_bonds=meta["k"], seed=meta["seed"],
                 max_items=meta["max_items"], size=meta.get("size", "medium"),
                 auto_grow=bool(meta.get("auto_grow", False)),
+                semantic_weight=float(meta.get("semantic_weight", 0.72)),
+                rff_sigma=float(meta.get("rff_sigma", 1.0)),
             )
             inst._next_id = int(meta["next_id"])
             inst._sleep_cycles = int(meta["sleep_cycles"])
             inst._pressure = float(meta["pressure"])
             ld = lambda k: np.load(io.BytesIO(zf.read(f"{k}.npy")), allow_pickle=False).astype(np.float32)  # noqa: E731
-            inst.M_dir[:] = ld("M_dir_re") + 1j * ld("M_dir_im")
-            inst.M_assoc[:] = ld("M_assoc_re") + 1j * ld("M_assoc_im")
-            inst._dir_tot = np.tensordot(inst._C, inst.M_dir, axes=([0], [0])).astype(np.complex64)
-            inst._assoc_tot = np.tensordot(inst._C, inst.M_assoc, axes=([0], [0])).astype(np.complex64)
-            for row in meta["items"]:
-                it = MemoryItem(
-                    item_id=int(row["id"]), text=row["text"], role=row["role"],
-                    salience=float(row["salience"]), hits=int(row["hits"]), meta=row.get("meta"),
-                )
-                inst._items.append(it)
-                inst._waves.append(inst.encode(it.text))
-                inst._strengths.append(float(row["strength"]))
+            same_emb = (
+                "item_embs.npy" in zf.namelist()
+                and int(meta.get("embed_dim", -1)) == int(emb_obj.dim)
+                and meta.get("embed_model") == getattr(emb_obj, "model", "custom")
+            )
+            if same_emb:
+                inst.M_dir[:] = ld("M_dir_re") + 1j * ld("M_dir_im")
+                inst.M_assoc[:] = ld("M_assoc_re") + 1j * ld("M_assoc_im")
+                inst._dir_tot = np.tensordot(inst._C, inst.M_dir, axes=([0], [0])).astype(np.complex64)
+                inst._assoc_tot = np.tensordot(inst._C, inst.M_assoc, axes=([0], [0])).astype(np.complex64)
+                saved_embs = ld("item_embs")
+                for row, ev in zip(meta["items"], saved_embs):
+                    ev_n = ev / max(float(np.linalg.norm(ev)), 1e-9)
+                    it = MemoryItem(
+                        item_id=int(row["id"]), text=row["text"], role=row["role"],
+                        salience=float(row["salience"]), hits=int(row["hits"]), meta=row.get("meta"),
+                    )
+                    inst._items.append(it)
+                    inst._embs.append(ev_n)
+                    inst._waves.append(inst.encode(it.text, is_query=False, emb=ev_n))
+                    inst._role_waves.append(inst._lexical_wave(it.text, role_weight=0.75))
+                    inst._strengths.append(float(row["strength"]))
+            else:
+                # Другой эмбеддер или старый v0.1.x файл: мягко переиндексируем все тексты батчем
+                rows = meta["items"]
+                if rows:
+                    vecs = emb_obj.embed([r["text"] for r in rows], is_query=False)
+                    for row, ev in zip(rows, vecs):
+                        it = MemoryItem(
+                            item_id=int(row["id"]), text=row["text"], role=row["role"],
+                            salience=float(row["salience"]), hits=int(row["hits"]), meta=row.get("meta"),
+                        )
+                        inst._items.append(it)
+                        inst._embs.append(ev)
+                        inst._strengths.append(float(row["strength"]))
+                    inst.resize()
         return inst

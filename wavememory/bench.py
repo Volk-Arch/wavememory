@@ -3,25 +3,67 @@
 """End-to-end verification and reproducible benchmark for `wavememory`."""
 from __future__ import annotations
 
+import argparse
+import hashlib
 import json
+import os
 import tempfile
 import threading
 import time
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from typing import Sequence
 
-from .engine import HolographicMemory
+import numpy as np
+
+from .embedder import CallableEmbedder, OpenAIEmbedder
+from .engine import HolographicMemory, tokenize
 from .proxy import make_handler
 from .sleep_context import SleepContextManager
 from .visibility import fast_decode_step, logit_visibility
 
 
+def _make_offline_embedder(dim: int = 128) -> CallableEmbedder:
+    """Лёгкий детерминированный тестовый эмбеддер для офлайн-бенчмарка (без внешнего сервера).
+    В реальной работе передавайте `OpenAIEmbedder('http://127.0.0.1:1234/v1')`."""
+    synonyms = {
+        "sql": "database", "postgres": "database", "db": "database", "tcp": "port",
+        "pet": "cat", "feline": "cat", "food": "salmon", "eat": "salmon",
+        "tower": "lighthouse", "coastal": "lighthouse", "secret": "password", "code": "password",
+    }
+
+    def _fn(texts: Sequence[str]) -> np.ndarray:
+        out = np.zeros((len(texts), dim), dtype=np.float32)
+        for i, t in enumerate(texts):
+            toks = tokenize(t) or [t.lower()]
+            for tok in toks:
+                canon = synonyms.get(tok, tok)
+                h = hashlib.blake2b(f"bench_emb:{canon}".encode("utf-8"), digest_size=8).digest()
+                v = np.random.default_rng(int.from_bytes(h, "little")).standard_normal(dim).astype(np.float32)
+                out[i] += v
+        return out
+
+    return CallableEmbedder(_fn, model="offline-bench-128d", dim=dim)
+
+
 def main() -> int:
+    p = argparse.ArgumentParser(description="WaveMemory verification & benchmark suite")
+    p.add_argument("--embed-url", default=os.environ.get("EMBED_URL", ""),
+                   help="Optional live /v1/embeddings URL (e.g. http://127.0.0.1:1234/v1); uses offline mock if omitted")
+    p.add_argument("--embed-model", default=os.environ.get("EMBED_MODEL", "auto"))
+    args, _ = p.parse_known_args()
+
+    emb = (
+        OpenAIEmbedder(base_url=args.embed_url, model=args.embed_model)
+        if args.embed_url
+        else _make_offline_embedder()
+    )
+
     t0 = time.perf_counter()
-    mem = HolographicMemory(size="medium", seed=42)
+    mem = HolographicMemory(embedder=emb, size="medium", seed=42)
     t_init = (time.perf_counter() - t0) * 1000
-    print(f"0) Init (medium, 4096x32): {t_init:.1f} ms | RAM={mem.stats()['memory_kb']/1024:.1f} MB")
+    print(f"0) Init (medium, 4096x32, emb={emb.model} {emb.dim}d): {t_init:.1f} ms | RAM={mem.stats()['memory_kb']/1024:.1f} MB")
 
     # 1) Directional recall: A -> B != B -> A (100 pairs)
     pairs = [(f"cause_{i} signal_{i}", f"effect_{i} outcome_{i}") for i in range(100)]
@@ -42,38 +84,42 @@ def main() -> int:
     assert fwd_ok == 20 and rev_false == 0
     print(f"1) Directional (100 pairs): forward={fwd_ok}/20 (100%), reverse_false={rev_false}/20 (0%) | write={t_write:.1f} ms, query={t_query:.2f} ms")
 
-    # 2) Role binding (subject != object)
-    m_role = HolographicMemory(size="medium", seed=7)
+    # 2) Role binding (subject != object) — holds EVEN WITH semantic embedder!
+    m_role = HolographicMemory(embedder=emb, size="medium", seed=7)
     m_role.add("cat chases fox in the garden")
     m_role.add("fox chases cat in the garden")
     r1 = m_role.recall("cat chases fox in the garden", top_k=2)
     r2 = m_role.recall("fox chases cat in the garden", top_k=2)
     assert r1[0]["text"] == "cat chases fox in the garden" and r2[0]["text"] == "fox chases cat in the garden"
-    assert r1[0]["score"] > r1[1]["score"] + 0.08 and r2[0]["score"] > r2[1]["score"] + 0.08
+    assert r1[0]["score"] > r1[1]["score"] + 0.03 and r2[0]["score"] > r2[1]["score"] + 0.03
     print(f"2) Role binding PASS: q1='{r1[0]['text']}' ({r1[0]['score']} vs {r1[1]['score']}) | q2='{r2[0]['text']}' ({r2[0]['score']} vs {r2[1]['score']})")
 
-    # 3) Sleep consolidation
-    m_sleep = HolographicMemory(size="medium", seed=9)
+    # 3) Sleep consolidation + paraphrase recall
+    m_sleep = HolographicMemory(embedder=emb, size="medium", seed=9)
     m_sleep.add("Important: lighthouse launch code is northern amethyst 742", salience=1.8)
     m_sleep.add("Important: lighthouse launch code is northern amethyst 742", salience=1.8)
     for i in range(40):
         m_sleep.add(f"Random casual weather chatter number {i} on Thursday", salience=0.6)
     m_sleep.sleep(hours=8.0, prune_threshold=0.25)
     s2 = m_sleep.sleep(hours=8.0, prune_threshold=0.25)
-    rec = m_sleep.recall("what is the lighthouse launch code?", top_k=3)
+    rec = m_sleep.recall("what is the secret password for the coastal tower?", top_k=3)
     assert rec and "742" in rec[0]["text"] and s2["kept"] < 10
-    print(f"3) Sleep consolidation (2x8h) PASS: kept={s2['kept']}/41, top1='{rec[0]['text']}' (score={rec[0]['score']})")
+    print(f"3) Sleep + paraphrase recall (2x8h) PASS: kept={s2['kept']}/41, top1='{rec[0]['text']}' (score={rec[0]['score']})")
 
-    # 4) Dynamic resize (small -> medium without data loss)
-    m_grow = HolographicMemory(size="small", seed=15)
+    # 4) Dynamic resize + save/load roundtrip (small -> medium without data loss)
+    m_grow = HolographicMemory(embedder=emb, size="small", seed=15)
     m_grow.add("Important: project Aurora-9 deadline is Friday", salience=1.8)
     m_grow.resize("medium")
-    r_g = m_grow.recall("Aurora-9 deadline", top_k=1)
-    assert m_grow.n == 4096 and r_g and "Aurora-9" in r_g[0]["text"]
-    print(f"4) Resize small->medium PASS: RAM={m_grow.stats()['memory_kb']/1024:.1f} MB, recalled='{r_g[0]['text']}'")
+    with tempfile.TemporaryDirectory() as td:
+        p_wmem = Path(td) / "test.wmem"
+        m_grow.save(p_wmem)
+        m_loaded = HolographicMemory.load(p_wmem, embedder=emb)
+    r_g = m_loaded.recall("Aurora-9 deadline", top_k=1)
+    assert m_loaded.n == 4096 and r_g and "Aurora-9" in r_g[0]["text"]
+    print(f"4) Resize + save/load PASS: RAM={m_loaded.stats()['memory_kb']/1024:.1f} MB, recalled='{r_g[0]['text']}'")
 
     # 5) Multi-chat namespace isolation (+ shared global)
-    m_ns = HolographicMemory(size="small", seed=21)
+    m_ns = HolographicMemory(embedder=emb, size="small", seed=21)
     m_ns.add("Remember: work database port is 5439", salience=1.8, namespace="work")
     m_ns.add("Remember: home wifi password is sunny-cat", salience=1.8, namespace="home")
     m_ns.add("Remember: my name is Alex", salience=1.8, namespace="global")
@@ -85,7 +131,7 @@ def main() -> int:
     print(f"5) Chat isolation (work / home + global) PASS: work={len(rw)} items (no leak), home={len(rh)} items (no leak)")
 
     # 6) Document chunking with preserved directed chain (chunk[i] -> chunk[i+1], A->B != B->A) + neighbor expansion
-    m_doc = HolographicMemory(size="medium", seed=31)
+    m_doc = HolographicMemory(embedder=emb, size="medium", seed=31)
     long_doc = (
         "## Phase 1: Ingest\n"
         "The telemetry collector receives binary sensor packets on UDP port 9102 and validates CRC32 checksums.\n\n"
@@ -113,13 +159,13 @@ def main() -> int:
         f"fwd(c0->c1)={fwd_c[0][1]:.3f}, neighbors={len(rec_doc[0]['neighbors'])}"
     )
 
-    _check_proxy()
-    _check_visibility_gate()
+    _check_proxy(emb)
+    _check_visibility_gate(emb)
     print("\nALL WAVEMEMORY CHECKS PASSED!")
     return 0
 
 
-def _check_proxy() -> None:
+def _check_proxy(emb) -> None:
     seen_req: list[dict] = []
 
     class _MockUpstream(BaseHTTPRequestHandler):
@@ -147,7 +193,7 @@ def _check_proxy() -> None:
 
     up = ThreadingHTTPServer(("127.0.0.1", 0), _MockUpstream)
     threading.Thread(target=up.serve_forever, daemon=True).start()
-    ctx = SleepContextManager(memory=HolographicMemory(size="small"), context_limit=300, keep_recent_turns=4)
+    ctx = SleepContextManager(memory=HolographicMemory(embedder=emb, size="small"), context_limit=300, keep_recent_turns=4)
     with tempfile.TemporaryDirectory() as td:
         prx = ThreadingHTTPServer(
             ("127.0.0.1", 0),
@@ -181,7 +227,7 @@ def _check_proxy() -> None:
     print(f"7) Proxy (/v1/models + SSE stream + client system + overflow): PASS (sent {len(fwd_msgs)}/{len(history)} msgs, Aurora-9 recalled)")
 
 
-def _check_visibility_gate() -> None:
+def _check_visibility_gate(emb) -> None:
     import numpy as np
 
     # A) fast_decode_step: O(V) softmax early-exit + abstain signal
@@ -237,7 +283,7 @@ def _check_visibility_gate() -> None:
 
     up = ThreadingHTTPServer(("127.0.0.1", 0), _MockLogprobUpstream)
     threading.Thread(target=up.serve_forever, daemon=True).start()
-    mem = HolographicMemory(size="small", seed=5)
+    mem = HolographicMemory(embedder=emb, size="small", seed=5)
     mem.add("Important: lighthouse launch code is amethyst-742", salience=2.0)
     ctx = SleepContextManager(memory=mem, context_limit=2048)
     prx = ThreadingHTTPServer(

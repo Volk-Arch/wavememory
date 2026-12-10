@@ -12,14 +12,16 @@ Run:
 """
 from __future__ import annotations
 
+import os
 import time
 
-from wavememory import HolographicMemory
+from wavememory import HolographicMemory, OpenAIEmbedder
 
 
 def main() -> None:
     t0 = time.perf_counter()
-    mem = HolographicMemory(size="medium")  # One shared 10 MB crystal for the whole agent team
+    emb = OpenAIEmbedder(os.environ.get("EMBED_URL", "http://127.0.0.1:1234/v1"))
+    mem = HolographicMemory(embedder=emb, size="medium")  # One shared 10 MB crystal for the whole agent team
 
     # 1. Architect defines shared specs (`global`) + keeps rough brainstorming private (`agent:architect`)
     mem.add(

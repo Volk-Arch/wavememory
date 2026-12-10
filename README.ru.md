@@ -2,17 +2,18 @@
 
 [English](https://github.com/Volk-Arch/wavememory/blob/main/README.md) | [Русский](https://github.com/Volk-Arch/wavememory/blob/main/README.ru.md)
 
-**Голографическая ассоциативная память для edge RAG и локальных LLM: направленная (`A → B ≠ B → A`), фиксированный объём `O(1)`, 10 МБ RAM, только NumPy + SciPy.**
+**Семантическая + голографическая ассоциативная память для edge RAG и локальных LLM: направленная (`A → B ≠ B → A`), с пониманием перефразировок (RU/EN/кросс-язык), фиксированный объём `O(1)`, 10 МБ RAM, только NumPy + SciPy.**
 
-Drop-in OpenAI-совместимый прокси для **LM Studio / Ollama / vLLM**, который превращает любое конечное контекстное окно в постоянную долговременную память через автоматическую консолидацию **Sleep-on-Overflow** — достаточно поменять один `base_url`.
+Drop-in OpenAI-совместимый прокси для **LM Studio / Ollama / vLLM**, который превращает любое конечное контекстное окно в постоянную семантическую долговременную память через автоматическую консолидацию **Sleep-on-Overflow** — использует ваш локальный `/v1/embeddings` (например `nomic-embed-text`, без лишних Python-зависимостей), понимая синонимы и перефразировки при сохранении направленности и ролевого связывания.
 
 ---
 
 ## Проверенные числа (`python -m wavememory.bench`)
 
 - **20 / 20 (100%)** прямых направленных срабатываний, **0 / 20 (0%)** ложных обратных (на 100 причинных парах).
-- **~19 мс** на запрос на CPU, **10 МБ RAM** (профиль `medium`), **0 GPU / 0 векторных БД**.
-- **Консолидация сном (2×8 ч):** 39 / 40 однократных шумовых реплик вычищаются автоматически, а важные и повторённые факты выживают.
+- **Перефразировки и кросс-язык (`nomic-embed-text-v2-moe`):** **10/16 top-1, 13/16 top-3 (81.2%)** на жёстких RU/EN/кросс-языковых перефразировках (было 2/16 без эмбеддера), с полным сохранением ролевого связывания («кот догнал лису» ≠ «лиса догнала кота»).
+- **10 МБ RAM** (профиль `medium`), **0 векторных БД**, **только NumPy + SciPy** (вызывает `/v1/embeddings` вашего LM Studio / Ollama через стандартный `urllib`).
+- **Консолидация сном (2×8 ч):** 40 / 40 однократных шумовых реплик вычищаются автоматически, а важные и повторённые факты выживают — и находятся даже по перефразировке без общих слов (`lighthouse launch code` ← `"secret password for the coastal tower"`).
 - **Живой тест на LM Studio (`qwen/qwen3-8b`, минимальный контекст `1024` токенов):** авто-определение окна `1024`, прогон 39 сообщений (>2× окна) со стримингом `stream=True` и авто-сном — **3 / 3** вытесненных факта точно восстановлены и до, и после перезапуска прокси в новом пустом чате.
 
 > **Честная граница:** на миллиардах документов FAISS / HNSW быстрее и точнее. Ниша WaveMemory — **edge и локальные LLM**: направленные связи, фиксированная память `O(1)`, отсутствие внешних БД и забывание шума во сне.
@@ -35,18 +36,18 @@ python -m wavememory.bench
 # или: wavememory-bench
 ```
 
-Требования: Python `>= 3.10`, `numpy >= 1.24`, `scipy >= 1.10`. Без PyTorch, без CUDA, без векторных БД.
+Требования: Python `>= 3.10`, `numpy >= 1.24`, `scipy >= 1.10`, плюс загруженная модель эмбеддингов в LM Studio / Ollama / OpenAI (например `nomic-embed-text`) или своя функция `embedder(texts) -> np.ndarray`. Без PyTorch и векторных БД.
 
 ---
 
 ## Быстрый старт (3 шага, 2 минуты)
 
-У вас уже запущен **LM Studio** (`http://127.0.0.1:1234/v1`) или **Ollama** (`http://127.0.0.1:11434/v1`)?
+У вас уже запущен **LM Studio** (`http://127.0.0.1:1234/v1` с чат-моделью + эмбеддером вроде `nomic-embed-text`) или **Ollama** (`http://127.0.0.1:11434/v1`)?
 
 ```bash
-# 1. Запустите прокси (сам определит размер контекста модели!)
+# 1. Запустите прокси (сам определит И контекст чат-модели, И загруженный эмбеддер!)
 wavememory-proxy --port 1235 --upstream http://127.0.0.1:1234/v1
-# (или: python -m wavememory.proxy --port 1235 --upstream http://127.0.0.1:1234/v1)
+# (или укажите отдельный сервер эмбеддингов: --embed-url http://127.0.0.1:11434/v1 --embed-model nomic-embed-text)
 ```
 
 **2. Поменяйте `base_url`** в клиенте (Open WebUI, Cline, Continue, ChatBox, OpenAI SDK) на `http://127.0.0.1:1235/v1`.
@@ -107,6 +108,9 @@ curl http://127.0.0.1:1235/v1/chat/completions \
 | `--host` | `HOST` | `127.0.0.1` | Адрес привязки (`0.0.0.0` для LAN / Docker) |
 | `--port` | `PORT` | `1235` | Порт прокси |
 | `--upstream` | `UPSTREAM` | `http://127.0.0.1:1234/v1` | OpenAI-совместимый сервер (LM Studio, Ollama, vLLM, OpenAI) |
+| `--embed-url` | `EMBED_URL` | *как `--upstream`* | OpenAI-совместимый сервер `/v1/embeddings` (LM Studio / Ollama / OpenAI) |
+| `--embed-model` | `EMBED_MODEL` | `auto` | ID модели эмбеддингов (`auto` сам выбирает загруженный эмбеддер вроде `nomic-embed-text`) |
+| `--embed-api-key` | `EMBED_API_KEY` | *как `--api-key`* | Bearer-токен для `--embed-url`, если он отделён от `--upstream` |
 | `--model` | `MODEL` | `""` *(из клиента)* | Модель по умолчанию, если клиент не передал `model` |
 | `--api-key` | `API_KEY` | `lm-studio` | Bearer-токен для upstream (заголовок клиента имеет приоритет) |
 | `--context` | `CONTEXT` | `auto` | Контекст модели в токенах или `auto` (определяется у LM Studio / Ollama / vLLM; фолбэк `8192`). Под свежий хвост по умолчанию идёт около половины окна (`max_window_tokens` в SDK), старое уходит в WaveMemory. |
@@ -155,13 +159,18 @@ curl http://127.0.0.1:1235/v1/chat/completions \
 
 ## Python SDK
 
-### 1. Автономная направленная память / Edge RAG (`HolographicMemory`)
+### 1. Автономная семантическая + направленная память (`HolographicMemory`)
 ```python
-from wavememory import HolographicMemory
+from wavememory import HolographicMemory, OpenAIEmbedder
+
+# Единый чистый путь: передайте OpenAIEmbedder (LM Studio / Ollama / OpenAI)
+# или любую свою функцию `embedder(texts: list[str]) -> np.ndarray`.
+emb = OpenAIEmbedder("http://127.0.0.1:1234/v1")  # сам находит загруженный эмбеддер
 
 mem = HolographicMemory(
+    embedder=emb,      # обязательно: гибридное семантическое + волновое кодирование
     size="medium",     # "small" | "medium" | "large" | "xl"
-    auto_grow=True,    # авто-рост профиля при заполнении на 85%
+    auto_grow=True,    # авто-рост профиля при заполнении около 85%
     seed=42,
 )
 
@@ -180,22 +189,24 @@ hits = mem.recall("проверка kid заголовка JWT", top_k=3, expand
 # Сон (вычищает однократный шум, закрепляет важное и повторённое)
 mem.sleep(hours=8.0, prune_threshold=0.25)
 
-print(mem.recall("когда дедлайн проекта Аврора?", top_k=5, namespace="work"))
+# Поиск по перефразировкам работает даже без общих слов!
+print(mem.recall("когда сдача нашего главного релиза?", top_k=5, namespace="work"))
 
-# Масштабирование и сохранение
+# Масштабирование и сохранение (переиндексация из кэша эмбеддингов без повторных запросов!)
 mem.resize("large")
 mem.save("assistant.wmem")
-mem = HolographicMemory.load("assistant.wmem")
+mem = HolographicMemory.load("assistant.wmem", embedder=emb)
 ```
 
 ### 2. Менеджер контекста и чат-клиент (`SleepContextManager`, `EndlessChat`)
 ```python
-from wavememory import EndlessChat, HolographicMemory, SleepContextManager
+from wavememory import EndlessChat, HolographicMemory, OpenAIEmbedder, SleepContextManager
 
+emb = OpenAIEmbedder("http://127.0.0.1:1234/v1")
 ctx = SleepContextManager(
-    memory=HolographicMemory(size="medium", auto_grow=True),
+    memory=HolographicMemory(embedder=emb, size="medium", auto_grow=True),
     context_limit=8192,            # полное окно модели
-    max_window_tokens=None,        # по умолчанию ~48% от context_limit
+    max_window_tokens=None,        # по умолчанию около половины context_limit
     keep_recent_turns=6,           # минимум свежих реплик в точном окне
     sleep_pressure_threshold=24.0, # порог запуска авто-сна
     recall_top_k=5,                # максимум дедуплицированных воспоминаний

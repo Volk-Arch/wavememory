@@ -2,17 +2,18 @@
 
 [English](https://github.com/Volk-Arch/wavememory/blob/main/README.md) | [Русский](https://github.com/Volk-Arch/wavememory/blob/main/README.ru.md)
 
-**Holographic associative memory for edge RAG & local LLMs: directional (`A → B ≠ B → A`), `O(1)` memory footprint, 10 MB RAM, NumPy + SciPy only.**
+**Semantic + holographic associative memory for edge RAG & local LLMs: directional (`A → B ≠ B → A`), paraphrase-aware (EN/RU/cross-lingual), `O(1)` memory footprint, 10 MB RAM, NumPy + SciPy only.**
 
-Drop-in OpenAI-compatible proxy for **LM Studio / Ollama / vLLM** that turns any fixed context window into persistent long-term memory via automatic **Sleep-on-Overflow** consolidation — change one `base_url` and forget about truncated context.
+Drop-in OpenAI-compatible proxy for **LM Studio / Ollama / vLLM** that turns any fixed context window into persistent semantic long-term memory via automatic **Sleep-on-Overflow** consolidation — uses your existing `/v1/embeddings` endpoint (e.g. `nomic-embed-text`, zero extra Python deps) to handle paraphrases, synonyms, and cross-lingual queries while keeping exact directional & role-bound recall.
 
 ---
 
 ## Verified Numbers (`python -m wavememory.bench`)
 
 - **20 / 20 (100%)** forward directional recall, **0 / 20 (0%)** false reverse matches (100 causal pairs).
-- **~19 ms** per query on CPU, **10 MB RAM** (`medium` profile), **0 GPU / 0 vector DB**.
-- **Sleep consolidation (2×8h):** 39 / 40 one-off noise items pruned automatically while important/repeated facts survive.
+- **Paraphrase & cross-lingual recall (`nomic-embed-text-v2-moe`):** **10/16 top-1, 13/16 top-3 (81.2%)** on hard EN/RU/cross-lingual paraphrases (up from 2/16 lexical-only), while preserving role binding (`cat chases fox` ≠ `fox chases cat`).
+- **10 MB RAM** (`medium` profile), **0 vector DB**, **NumPy + SciPy only** (calls your local LM Studio / Ollama `/v1/embeddings` via stdlib `urllib`).
+- **Sleep consolidation (2×8h):** 40 / 40 one-off noise items pruned automatically while important/repeated facts survive — even when recalled by a paraphrase with zero shared words (`lighthouse launch code` ← `"secret password for the coastal tower"`).
 - **Live LM Studio test (`qwen/qwen3-8b`, minimal `1024`-token context):** auto-detected `1024` tokens, survived 39 messages (>2× context overflow) with SSE streaming and automatic sleep, recalled **3 / 3** evicted facts both before and after proxy restart in an empty chat.
 
 > **Honest boundary:** For billions of documents, FAISS / HNSW is faster and more accurate. WaveMemory is built for **edge & local LLMs**: directional links, `O(1)` fixed footprint, zero external database, and sleep-based forgetting of noise.
@@ -35,18 +36,18 @@ python -m wavememory.bench
 # or: wavememory-bench
 ```
 
-Requirements: Python `>= 3.10`, `numpy >= 1.24`, `scipy >= 1.10`. No PyTorch, no CUDA, no vector DB.
+Requirements: Python `>= 3.10`, `numpy >= 1.24`, `scipy >= 1.10`, plus an embedding model loaded in LM Studio / Ollama / OpenAI (e.g. `nomic-embed-text`) or any custom `embedder(texts) -> np.ndarray` callable. No PyTorch, no vector DB.
 
 ---
 
 ## Quick Start (3 steps, 2 minutes)
 
-Already running **LM Studio** (`http://127.0.0.1:1234/v1`) or **Ollama** (`http://127.0.0.1:11434/v1`)?
+Already running **LM Studio** (`http://127.0.0.1:1234/v1` with a chat model + an embedding model like `nomic-embed-text`) or **Ollama** (`http://127.0.0.1:11434/v1`)?
 
 ```bash
-# 1. Start WaveMemory proxy (auto-detects your model's context limit)
+# 1. Start WaveMemory proxy (auto-detects BOTH your chat context limit and your embedding model!)
 wavememory-proxy --port 1235 --upstream http://127.0.0.1:1234/v1
-# (or: python -m wavememory.proxy --port 1235 --upstream http://127.0.0.1:1234/v1)
+# (or point to a separate embedding server: --embed-url http://127.0.0.1:11434/v1 --embed-model nomic-embed-text)
 ```
 
 **2. Change `base_url`** in your client (Open WebUI, Cline, Continue, ChatBox, OpenAI SDK) to `http://127.0.0.1:1235/v1`.
@@ -107,6 +108,9 @@ Want to test live long-term memory right away without configuring any GUI client
 | `--host` | `HOST` | `127.0.0.1` | Bind address (`0.0.0.0` for LAN / Docker) |
 | `--port` | `PORT` | `1235` | Proxy listening port |
 | `--upstream` | `UPSTREAM` | `http://127.0.0.1:1234/v1` | Upstream OpenAI-compatible server (LM Studio, Ollama, vLLM, OpenAI) |
+| `--embed-url` | `EMBED_URL` | *same as `--upstream`* | OpenAI-compatible `/v1/embeddings` server (LM Studio / Ollama / OpenAI) |
+| `--embed-model` | `EMBED_MODEL` | `auto` | Embedding model ID (`auto` picks a loaded embedding model such as `nomic-embed-text`) |
+| `--embed-api-key` | `EMBED_API_KEY` | *same as `--api-key`* | Bearer token for `--embed-url` if separate from `--upstream` |
 | `--model` | `MODEL` | `""` *(client's)* | Default model ID if a client omits `model` |
 | `--api-key` | `API_KEY` | `lm-studio` | Upstream Bearer token (client `Authorization` takes precedence) |
 | `--context` | `CONTEXT` | `auto` | Context window in tokens or `auto` (detects from LM Studio / Ollama / vLLM; fallback `8192`). Fresh tail defaults to ~half of the window (`max_window_tokens` in SDK); older turns overflow into WaveMemory. |
@@ -151,13 +155,18 @@ Want to test live long-term memory right away without configuring any GUI client
 
 ## Python SDK
 
-### 1. Standalone Directional Edge RAG (`HolographicMemory`)
+### 1. Standalone Semantic + Directional Edge RAG (`HolographicMemory`)
 ```python
-from wavememory import HolographicMemory
+from wavememory import HolographicMemory, OpenAIEmbedder
+
+# Single clean semantic path: pass an OpenAIEmbedder (LM Studio / Ollama / OpenAI)
+# or any custom callable `embedder(texts: list[str]) -> np.ndarray`.
+emb = OpenAIEmbedder("http://127.0.0.1:1234/v1")  # auto-detects loaded embedding model
 
 mem = HolographicMemory(
+    embedder=emb,      # required: semantic + wave hybrid encoding
     size="medium",     # "small" | "medium" | "large" | "xl"
-    auto_grow=True,    # auto-upgrade profile at 85% capacity
+    auto_grow=True,    # auto-upgrade profile at ~85% capacity
     seed=42,
 )
 
@@ -176,22 +185,24 @@ hits = mem.recall("JWT kid header check", top_k=3, expand_neighbors=1)  # includ
 # Sleep consolidation (prunes one-off noise, retains repeated/important facts)
 mem.sleep(hours=8.0, prune_threshold=0.25)
 
-print(mem.recall("when is Aurora-9 deadline?", top_k=5, namespace="work"))
+# Paraphrase recall works even without shared keywords!
+print(mem.recall("when is our main release due?", top_k=5, namespace="work"))
 
-# Resize & persist
+# Resize & persist (re-indexes from cached embeddings — zero extra embedder calls!)
 mem.resize("large")
 mem.save("assistant.wmem")
-mem = HolographicMemory.load("assistant.wmem")
+mem = HolographicMemory.load("assistant.wmem", embedder=emb)
 ```
 
 ### 2. Context Manager & Drop-in Chat (`SleepContextManager`, `EndlessChat`)
 ```python
-from wavememory import EndlessChat, HolographicMemory, SleepContextManager
+from wavememory import EndlessChat, HolographicMemory, OpenAIEmbedder, SleepContextManager
 
+emb = OpenAIEmbedder("http://127.0.0.1:1234/v1")
 ctx = SleepContextManager(
-    memory=HolographicMemory(size="medium", auto_grow=True),
+    memory=HolographicMemory(embedder=emb, size="medium", auto_grow=True),
     context_limit=8192,            # total model context window
-    max_window_tokens=None,        # defaults to ~48% of context_limit
+    max_window_tokens=None,        # defaults to ~half of context_limit
     keep_recent_turns=6,           # minimum exact recent messages kept
     sleep_pressure_threshold=24.0, # auto-sleep trigger threshold
     recall_top_k=5,                # max deduplicated memories injected

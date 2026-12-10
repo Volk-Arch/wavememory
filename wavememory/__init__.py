@@ -12,6 +12,7 @@
 """
 from __future__ import annotations
 
+from .embedder import CallableEmbedder, OpenAIEmbedder, coerce_embedder, detect_embedding_model
 from .engine import MEMORY_PROFILES, HolographicMemory, chunk_text
 from .sleep_context import EndlessChat, SleepContextManager
 from .visibility import fast_decode_step, logit_visibility, response_visibility
@@ -19,6 +20,10 @@ from .visibility import fast_decode_step, logit_visibility, response_visibility
 __all__ = [
     "HolographicMemory",
     "MEMORY_PROFILES",
+    "OpenAIEmbedder",
+    "CallableEmbedder",
+    "coerce_embedder",
+    "detect_embedding_model",
     "SleepContextManager",
     "EndlessChat",
     "chunk_text",
@@ -26,4 +31,4 @@ __all__ = [
     "response_visibility",
     "fast_decode_step",
 ]
-__version__ = "0.1.2"
+__version__ = "0.2.0"
