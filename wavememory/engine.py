@@ -374,6 +374,9 @@ class HolographicMemory:
         def gnorm(x):
             return x / max(float(np.linalg.norm(x)), 1e-9)
 
+        def wnorm(x):
+            return x * (np.sqrt(float(self.n)) / max(float(np.linalg.norm(x)), 1e-9))
+
         zero_e = np.zeros(self.embedder.dim, dtype=np.float32)
         e = sum((self._embed_one(t, is_query=True) for t in pos), zero_e.copy())
         e -= sum((self._embed_one(t, is_query=True) for t in neg), zero_e.copy())
@@ -382,12 +385,12 @@ class HolographicMemory:
         def comb(role_weight):
             z = sum((self.encode(t, role_weight=role_weight, is_query=True) for t in pos), np.zeros(self.n, dtype=np.complex64))
             z -= sum((self.encode(t, role_weight=role_weight, is_query=True) for t in neg), np.zeros(self.n, dtype=np.complex64))
-            return gnorm(z).astype(np.complex64)
+            return wnorm(z).astype(np.complex64)
 
         q_sem, q_role = comb(0.25), comb(0.65)
         zl = sum((self._lexical_wave(t, role_weight=0.75) for t in pos), np.zeros(self.n, dtype=np.complex64))
         zl -= sum((self._lexical_wave(t, role_weight=0.75) for t in neg), np.zeros(self.n, dtype=np.complex64))
-        q_lex_role = gnorm(zl).astype(np.complex64)
+        q_lex_role = wnorm(zl).astype(np.complex64)
         return q_emb, q_sem, q_role, q_lex_role
 
     def _bond_write(self, stack: np.ndarray, tot: np.ndarray, src: np.ndarray, dst: np.ndarray, weight: float = 1.0) -> None:

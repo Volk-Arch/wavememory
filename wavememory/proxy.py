@@ -45,28 +45,31 @@ def make_llm_decomposer(upstream: str, model: str, api_key: str = "lm-studio", t
         headers["Authorization"] = f"Bearer {api_key}"
 
     def decompose(query: str):
+        u_content = query + ("\n/no_think" if "qwen3" in model.lower() else "")
         payload = {
             "model": model,
             "messages": [
                 {"role": "system", "content": _RELATIONAL_DECOMPOSE_PROMPT},
-                {"role": "user", "content": query + "\n/no_think"},
+                {"role": "user", "content": u_content},
             ],
             "temperature": 0.0,
-            "max_tokens": 600,
+            "max_tokens": 300,
         }
         req = urllib.request.Request(url, data=json.dumps(payload).encode("utf-8"), headers=headers, method="POST")
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             body = json.loads(resp.read().decode("utf-8"))
-        text = body["choices"][0]["message"]["content"]
-        m = re.search(r"\{.*\}", text, re.DOTALL)
-        if not m:
-            return None
-        try:
-            d = json.loads(m.group(0))
-        except Exception:
-            return None
-        if isinstance(d, dict) and (d.get("positive") or d.get("negative")):
-            return d
+        text = body["choices"][0]["message"]["content"] or ""
+        text = re.sub(r"<think>.*?</think>", "", text, flags=re.DOTALL).strip()
+        dec = json.JSONDecoder()
+        for m in re.finditer(r"\{", text):
+            try:
+                d, _ = dec.raw_decode(text, m.start())
+                if isinstance(d, dict) and (d.get("positive") or d.get("negative")):
+                    return d
+                if isinstance(d, dict) and "query" in d:
+                    return None
+            except Exception:
+                continue
         return None
 
     return decompose

@@ -16,9 +16,21 @@ _IMPORTANT_MARKERS = re.compile(
     re.IGNORECASE,
 )
 
-# Маркеры реляционного запроса («X, но для Y», «как X только Y») — кандидаты на композицию.
+# Маркеры реляционного запроса («X, но для Y», «как X, только Y», «X вместо Y») — кандидаты на композицию.
+# Намеренно не срабатывает на одиночные «для», «но», «только» в обычных вопросах.
 _RELATIONAL_HINT = re.compile(
-    r"(\bно\b|\bтолько\b|\bвместо\b|\bдля\b|\bкак\b.{0,40}\bтолько\b|\binstead\b|\bbut for\b|\brather than\b|\bfor\b.{0,30}\binstead\b)",
+    r"("
+    r"\bкак\b.{1,45}\b(но|только|а\s+не)\b"
+    r"|,\s*\b(но|только)\b\s+(для\b|про\b|в\b|у\b|на\b|с\b|девоч|мальч|женщ|мужч|герман|япон|итал|испан|франц|staging|prod|payment|auth|postgres|redis)"
+    r"|\b(но|только)\s+для\b"
+    r"|\bвместо\b"
+    r"|\bа\s+не\b"
+    r"|\binstead\s+of\b"
+    r"|\bbut\s+for\b"
+    r"|\brather\s+than\b"
+    r"|\blike\b.{1,40}\b(but|only|for)\b"
+    r"|\bfor\b.{1,30}\binstead\b"
+    r")",
     re.IGNORECASE,
 )
 
