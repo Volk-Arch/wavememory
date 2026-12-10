@@ -14,6 +14,7 @@ from pathlib import Path
 from .engine import HolographicMemory
 from .proxy import make_handler
 from .sleep_context import SleepContextManager
+from .visibility import fast_decode_step, logit_visibility
 
 
 def main() -> int:
@@ -113,6 +114,7 @@ def main() -> int:
     )
 
     _check_proxy()
+    _check_visibility_gate()
     print("\nALL WAVEMEMORY CHECKS PASSED!")
     return 0
 
@@ -177,6 +179,100 @@ def _check_proxy() -> None:
         prx.shutdown()
         up.shutdown()
     print(f"7) Proxy (/v1/models + SSE stream + client system + overflow): PASS (sent {len(fwd_msgs)}/{len(history)} msgs, Aurora-9 recalled)")
+
+
+def _check_visibility_gate() -> None:
+    import numpy as np
+
+    # A) fast_decode_step: O(V) softmax early-exit + abstain signal
+    logits_sharp = np.zeros(1024, dtype=np.float32)
+    logits_sharp[77] = 12.0
+    logits_sharp[12] = 2.0
+    d_sharp = fast_decode_step(logits_sharp, gap_threshold=6.0, abstain_threshold=0.85)
+    assert d_sharp["token_id"] == 77 and d_sharp["skipped_softmax"] and not d_sharp["abstain"]
+
+    logits_ambig = np.zeros(1024, dtype=np.float32)
+    logits_ambig[5] = 4.0
+    logits_ambig[9] = 3.7
+    d_ambig = fast_decode_step(logits_ambig, gap_threshold=6.0, abstain_threshold=0.85, rng=np.random.default_rng(0))
+    assert not d_ambig["skipped_softmax"] and d_ambig["abstain"] and d_ambig["visibility"] < 0.35
+
+    # B) Proxy visibility gate: skips memory on confident answer, triggers memory + fixes on uncertain answer
+    calls: list[dict] = []
+
+    class _MockLogprobUpstream(BaseHTTPRequestHandler):
+        def do_POST(self):
+            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])).decode("utf-8"))
+            calls.append(body)
+            sys_txt = " ".join(m.get("content", "") for m in body.get("messages", []) if m.get("role") == "system")
+            q_txt = body.get("messages", [{}])[-1].get("content", "")
+            if "Japan" in q_txt:
+                ans_tok, gap = "Tokyo", 12.0
+            elif "amethyst-742" in sys_txt:
+                ans_tok, gap = "amethyst-742", 11.0
+            else:
+                ans_tok, gap = "unknown-000", 0.35
+            resp = {
+                "choices": [{
+                    "message": {"role": "assistant", "content": ans_tok},
+                    "logprobs": {"content": [{
+                        "token": ans_tok,
+                        "logprob": -0.01,
+                        "top_logprobs": [
+                            {"token": ans_tok, "logprob": -0.01},
+                            {"token": "alt", "logprob": -0.01 - gap},
+                        ],
+                    }]},
+                }]
+            }
+            raw = json.dumps(resp).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def log_message(self, *a):
+            return
+
+    up = ThreadingHTTPServer(("127.0.0.1", 0), _MockLogprobUpstream)
+    threading.Thread(target=up.serve_forever, daemon=True).start()
+    mem = HolographicMemory(size="small", seed=5)
+    mem.add("Important: lighthouse launch code is amethyst-742", salience=2.0)
+    ctx = SleepContextManager(memory=mem, context_limit=2048)
+    prx = ThreadingHTTPServer(
+        ("127.0.0.1", 0),
+        make_handler(ctx, f"http://127.0.0.1:{up.server_address[1]}/v1", "local-8b", "k", None, visibility_gate=0.95),
+    )
+    threading.Thread(target=prx.serve_forever, daemon=True).start()
+    base = f"http://127.0.0.1:{prx.server_address[1]}"
+
+    # 1) Confident known question -> 1 call, memory NOT triggered
+    r_ok = json.loads(urllib.request.urlopen(urllib.request.Request(
+        f"{base}/v1/chat/completions",
+        data=json.dumps({"model": "local-8b", "messages": [{"role": "user", "content": "Capital of Japan?"}]}).encode("utf-8"),
+        headers={"Content-Type": "application/json"}, method="POST",
+    ), timeout=5).read().decode("utf-8"))
+    assert r_ok["choices"][0]["message"]["content"] == "Tokyo"
+    assert not r_ok["wavememory"]["visibility_gate"]["triggered"] and r_ok["wavememory"]["recalled"] == 0
+
+    # 2) Uncertain private question -> gate triggers, recalls amethyst-742, visibility jumps to ~1.0
+    r_fix = json.loads(urllib.request.urlopen(urllib.request.Request(
+        f"{base}/v1/chat/completions",
+        data=json.dumps({"model": "local-8b", "messages": [{"role": "user", "content": "What is the lighthouse launch code?"}]}).encode("utf-8"),
+        headers={"Content-Type": "application/json"}, method="POST",
+    ), timeout=5).read().decode("utf-8"))
+    vg = r_fix["wavememory"]["visibility_gate"]
+    assert r_fix["choices"][0]["message"]["content"] == "amethyst-742"
+    assert vg["triggered"] and r_fix["wavememory"]["recalled"] >= 1
+    assert vg["v_min_before"] < 0.5 and vg["v_min_after"] > 0.99
+    assert logit_visibility(12.0, 2.0) > 0.999
+    prx.shutdown()
+    up.shutdown()
+    print(
+        f"8) Visibility gate + fast_decode_step PASS: "
+        f"known=skipped_RAG, private=triggered (V: {vg['v_min_before']:.3f} -> {vg['v_min_after']:.3f})"
+    )
 
 
 if __name__ == "__main__":

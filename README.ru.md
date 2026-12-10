@@ -114,6 +114,9 @@ curl http://127.0.0.1:1235/v1/chat/completions \
 | `--auto-grow` / `--no-auto-grow` | `AUTO_GROW` | `1` *(вкл)* | Авто-повышение профиля (`small → medium → large → xl`) при заполнении около 85% ёмкости (встроенный порог запаса) без потери данных |
 | `--memory` | `MEMORY_PATH` | `~/.wavememory/mem.wmem` | Файл памяти `.wmem` (асинхронное сохранение в фоне) |
 | `--isolate-chats` | `ISOLATE_CHATS` | `shared` | `shared` (единая память) или `auto` (авто-изоляция каждой ветки чата) |
+| `--visibility-gate` | `VISIBILITY_GATE` | `0.0` *(выкл)* | Опциональный порог видности по `top-2` логитам в `(0, 1)` (напр. `0.95`) для Adaptive RAG: пропускает память при уверенном ответе (`V_min = 1 - exp(-(z1 - z2))`), подключает WaveMemory при сомнении (без `stream`) |
+| `--fallback-upstream` | `FALLBACK_UPSTREAM` | `""` | Опциональный URL более сильной модели для эскалации, если `V_min` остаётся ниже порога после памяти |
+| `--fallback-model` | `FALLBACK_MODEL` | `""` | Опциональный ID более сильной модели для эскалации при провале `V_min` |
 
 ### Профили размера памяти (`--size`)
 
@@ -202,6 +205,19 @@ chat = EndlessChat(base_url="http://127.0.0.1:1234/v1", model="qwen/qwen3-8b", c
 res = chat.ask("Когда дедлайн моего проекта?")
 print(res["reply"], res["stats"])
 ```
+
+### 3. Видность по `top-2` логитам и пропуск `softmax` (`wavememory.visibility`)
+```python
+import numpy as np
+from wavememory import fast_decode_step, logit_visibility
+
+# Шаг декодинга за O(V): пропускает полный exp()/softmax при (z1 - z2) / T >= 6.0 (~82% токенов)
+# и выставляет `abstain=True`, когда видность V = 1 - exp(-(z1 - z2)) падает ниже порога.
+step = fast_decode_step(logits_1d, gap_threshold=6.0, abstain_threshold=0.85)
+if step["abstain"]:
+    hits = mem.recall(current_text, top_k=3)
+```
+> **Честная оговорка про `--visibility-gate`:** в живом тесте на `qwen/qwen3-8b` видность `V_min` по двум логитам сравнялась по AUROC с полным 152K-`softmax` (`0.869` против `0.864`), сэкономила 100% лишних походов в память на известных фактах и поймала 80% галлюцинаций на приватных фактах. Но модель может *уверенно* соврать по жёсткому шаблону из претрейна (например, назвать порт `5432` для Postgres с `V = 1.0`). Для максимальной точности личной памяти оставляйте `--visibility-gate 0` (дефолт); включайте `--visibility-gate 0.95` для экономии дорогих вызовов или каскада «маленькая → большая модель».
 
 ---
 

@@ -14,6 +14,16 @@ from __future__ import annotations
 
 from .engine import MEMORY_PROFILES, HolographicMemory, chunk_text
 from .sleep_context import EndlessChat, SleepContextManager
+from .visibility import fast_decode_step, logit_visibility, response_visibility
 
-__all__ = ["HolographicMemory", "MEMORY_PROFILES", "SleepContextManager", "EndlessChat", "chunk_text"]
-__version__ = "0.1.1"
+__all__ = [
+    "HolographicMemory",
+    "MEMORY_PROFILES",
+    "SleepContextManager",
+    "EndlessChat",
+    "chunk_text",
+    "logit_visibility",
+    "response_visibility",
+    "fast_decode_step",
+]
+__version__ = "0.1.2"

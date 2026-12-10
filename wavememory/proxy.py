@@ -16,6 +16,7 @@ from pathlib import Path
 
 from .engine import MEMORY_PROFILES, HolographicMemory
 from .sleep_context import SleepContextManager, _msg_text, detect_upstream_context
+from .visibility import response_visibility
 
 _CHAT_PATH_RE = re.compile(r"^/c/([^/]+)(/.*)$")
 
@@ -56,8 +57,13 @@ def make_handler(
     api_key: str = "lm-studio",
     save_path: Path | None = None,
     isolate_chats: str = "shared",
+    visibility_gate: float = 0.0,
+    fallback_upstream: str = "",
+    fallback_model: str = "",
 ):
     up = upstream.rstrip("/")
+    fb_up = fallback_upstream.rstrip("/") if fallback_upstream else ""
+    gate_thr = max(0.0, min(1.0, float(visibility_gate)))
     lock = threading.Lock()
     save_lock = threading.Lock()
 
@@ -176,18 +182,121 @@ def make_handler(
                 return u if u else _auto_chat_id(body.get("messages") or [])
             return None
 
+        def _call_upstream_json(self, url_base: str, payload_dict: dict, auth: str) -> tuple[int, bytes, str]:
+            req = urllib.request.Request(
+                f"{url_base}/chat/completions",
+                data=json.dumps(payload_dict, ensure_ascii=False).encode("utf-8"),
+                headers={"Content-Type": "application/json", "Authorization": auth},
+                method="POST",
+            )
+            try:
+                with urllib.request.urlopen(req, timeout=180.0) as r:
+                    return int(r.status), r.read(), r.headers.get("Content-Type", "application/json")
+            except urllib.error.HTTPError as e:
+                return int(e.code), e.read(), e.headers.get("Content-Type", "application/json")
+
+        def _handle_chat_gated(self, body: dict, ns: str | None, ns_store: str, auth: str):
+            """Adaptive RAG + optional model cascade gated by top-2 logit visibility."""
+            msgs_in = body.get("messages") or []
+            base_fwd = dict(body)
+            base_fwd["stream"] = False
+            if not base_fwd.get("model") and default_model:
+                base_fwd["model"] = default_model
+
+            with lock:
+                clean_msgs, _, _ = ctx.prepare_messages(msgs_in, namespace=ns, inject_memory=False)
+            p1_req = dict(base_fwd)
+            p1_req["messages"] = clean_msgs
+            p1_req["logprobs"] = True
+            p1_req["top_logprobs"] = max(2, int(p1_req.get("top_logprobs") or 2))
+
+            try:
+                code, raw, ctype = self._call_upstream_json(up, p1_req, auth)
+            except Exception as e:
+                return self._send_json(502, {"error": f"upstream error: {e}"})
+            if code != 200:
+                self.send_response(code)
+                self._cors()
+                self.send_header("Content-Type", ctype)
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+                return
+
+            ans = json.loads(raw.decode("utf-8"))
+            vis1 = response_visibility((ans.get("choices") or [{}])[0])
+            v1 = vis1["v_min"]
+            need_mem = (v1 is None) or (v1 < gate_thr)
+            recalled: list[dict] = []
+            vis_after = vis1
+            escalated = False
+
+            if need_mem:
+                with lock:
+                    enriched, recalled, _ = ctx.prepare_messages(msgs_in, namespace=ns, inject_memory=True)
+                if recalled:
+                    p2_req = dict(base_fwd)
+                    p2_req["messages"] = enriched
+                    p2_req["logprobs"] = True
+                    p2_req["top_logprobs"] = max(2, int(p2_req.get("top_logprobs") or 2))
+                    try:
+                        c2, r2, _ = self._call_upstream_json(up, p2_req, auth)
+                        if c2 == 200:
+                            ans = json.loads(r2.decode("utf-8"))
+                            vis_after = response_visibility((ans.get("choices") or [{}])[0])
+                    except Exception:
+                        pass
+
+                v2 = vis_after["v_min"]
+                if (fb_up or fallback_model) and (v2 is None or v2 < gate_thr):
+                    fb_req = dict(base_fwd)
+                    fb_req["messages"] = enriched if recalled else clean_msgs
+                    if fallback_model:
+                        fb_req["model"] = fallback_model
+                    try:
+                        cf, rf, _ = self._call_upstream_json(fb_up or up, fb_req, auth)
+                        if cf == 200:
+                            ans = json.loads(rf.decode("utf-8"))
+                            escalated = True
+                    except Exception:
+                        pass
+
+            reply = (ans.get("choices") or [{}])[0].get("message", {}).get("content", "")
+            with lock:
+                if reply and _is_important_reply(reply):
+                    ctx._archive_message("assistant", reply, salience=1.0, namespace=ns_store)
+                    ctx._maybe_sleep()
+                st = ctx.stats()
+            _save_async()
+            ans["wavememory"] = {
+                "recalled": len(recalled),
+                "namespace": ns_store,
+                "visibility_gate": {
+                    "threshold": gate_thr,
+                    "triggered": bool(need_mem),
+                    "escalated": escalated,
+                    "v_min_before": vis1["v_min"],
+                    "v_min_after": vis_after["v_min"],
+                    "skip_softmax_ratio": vis_after["skip_softmax_ratio"],
+                },
+                "stats": st,
+            }
+            return self._send_json(200, ans)
+
         def _handle_chat(self, body: dict, url_ns: str | None = None):
             msgs_in = body.get("messages") or []
             stream = bool(body.get("stream", False))
             ns = self._resolve_namespace(body, url_ns)
             ns_store = ns if ns else "global"
+            auth = self.headers.get("Authorization") or f"Bearer {api_key}"
+            if gate_thr > 0.0 and not stream:
+                return self._handle_chat_gated(body, ns, ns_store, auth)
             with lock:
                 enriched, recalled, _meta = ctx.prepare_messages(msgs_in, namespace=ns)
             fwd = dict(body)
             if not fwd.get("model") and default_model:
                 fwd["model"] = default_model
             fwd["messages"] = enriched
-            auth = self.headers.get("Authorization") or f"Bearer {api_key}"
             req = urllib.request.Request(
                 f"{up}/chat/completions",
                 data=json.dumps(fwd, ensure_ascii=False).encode("utf-8"),
@@ -277,6 +386,12 @@ def main() -> int:
     p.add_argument("--isolate-chats", default=os.environ.get("ISOLATE_CHATS", "shared"),
                    choices=("shared", "auto"),
                    help="Chat isolation: 'shared' (one memory across chats; use /c/<name>/v1 for projects) or 'auto' (isolate per conversation)")
+    p.add_argument("--visibility-gate", type=float, default=float(os.environ.get("VISIBILITY_GATE", "0.0")),
+                   help="Optional top-2 logit visibility threshold in (0, 1) for Adaptive RAG (e.g. 0.95); 0 disables (default)")
+    p.add_argument("--fallback-upstream", default=os.environ.get("FALLBACK_UPSTREAM", ""),
+                   help="Optional stronger upstream URL when visibility stays below --visibility-gate after memory recall")
+    p.add_argument("--fallback-model", default=os.environ.get("FALLBACK_MODEL", ""),
+                   help="Optional stronger model ID for escalation when visibility stays below --visibility-gate")
     args = p.parse_args()
 
     if str(args.context).lower() == "auto":
@@ -297,13 +412,28 @@ def main() -> int:
     ctx = SleepContextManager(memory=mem, context_limit=ctx_limit)
     srv = ThreadingHTTPServer(
         (args.host, args.port),
-        make_handler(ctx, args.upstream, args.model, args.api_key, save_path, isolate_chats=args.isolate_chats),
+        make_handler(
+            ctx,
+            args.upstream,
+            args.model,
+            args.api_key,
+            save_path,
+            isolate_chats=args.isolate_chats,
+            visibility_gate=args.visibility_gate,
+            fallback_upstream=args.fallback_upstream,
+            fallback_model=args.fallback_model,
+        ),
+    )
+    gate_info = (
+        f" | visibility_gate={args.visibility_gate:.2f}"
+        + (f" -> fallback={args.fallback_model or args.fallback_upstream}" if (args.fallback_model or args.fallback_upstream) else "")
+        if args.visibility_gate > 0.0 else ""
     )
     print(
         f"WaveMemory proxy listening on http://{args.host}:{args.port}/v1 -> {args.upstream}\n"
         f"  context={ctx_limit} tokens ({ctx_src}, fresh window={ctx.max_window_tokens}) | "
         f"memory={mem.size} ({mem.stats()['memory_kb']/1024:.1f} MB, auto_grow={mem.auto_grow}) | "
-        f"chats={args.isolate_chats} | file={save_path}"
+        f"chats={args.isolate_chats}{gate_info} | file={save_path}"
     )
     srv.serve_forever()
     return 0

@@ -203,13 +203,14 @@ class SleepContextManager:
         client_messages: list[dict[str, Any]],
         namespace: str | None = None,
         include_global: bool = True,
+        inject_memory: bool = True,
     ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, Any]]:
         """Прозрачный режим для прокси (OpenAI-клиенты шлют всю историю + свой system prompt целиком):
           1. Сохраняет исходный `system` prompt клиента.
           2. Изолирует память по чатам (`namespace` — по URL `/c/<chat>/v1`, заголовку `X-WaveMemory-Chat`,
              либо по `user` полю; при `namespace=None` — единая общая память `global`).
           3. При переполнении `max_window_tokens` сворачивает старый префикс в `HolographicMemory` (+ авто-сон).
-          4. Дописывает дедуплицированный блок `[Long-Term Memory]` по резонансу с последним запросом."""
+          4. При `inject_memory=True` дописывает дедуплицированный блок `[Long-Term Memory]`."""
         ns_store = str(namespace) if namespace else "global"
         sys_msgs = [dict(m) for m in client_messages if m.get("role") == "system"]
         conv = [dict(m) for m in client_messages if m.get("role") != "system"]
@@ -240,7 +241,7 @@ class SleepContextManager:
                 namespace=namespace,
                 include_global=include_global,
             )
-            if user_query else []
+            if (inject_memory and user_query) else []
         )
         recalled: list[dict[str, Any]] = []
         rec_waves: list[Any] = []
