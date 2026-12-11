@@ -95,7 +95,17 @@ def main() -> int:
         top2 = m_tr.predict_next(a, [c] + others, top_k=1, steps=2)
         tr_ok += int(bool(top2 and top2[0][0] == c))
     assert tr_ok >= 38, f"2-hop wave transitivity failed: {tr_ok}/40"
-    print(f"1) Directional (100 pairs): forward={fwd_ok}/20 (100%), reverse_false={rev_false}/20 (0%), 2-hop transitivity={tr_ok}/40 | write={t_write:.1f} ms, query={t_query:.2f} ms")
+    # 1c) Bidirectional wave cloud intersection: bridge(A, B) finds X in A -> X -> B without graph walk!
+    br_ok = 0
+    for i, (a, b, c) in enumerate(chains[:20]):
+        d1, d2 = f"deadend_{i} xnoise_{i}", f"other_{i} ynoise_{i}"
+        m_tr.remember_pair(a, d1)
+        m_tr.remember_pair(d2, c)
+        cands_br = [b, d1, d2, chains[(i + 1) % 40][1], chains[(i + 2) % 40][1]]
+        br = m_tr.bridge(a, c, candidates=cands_br, top_k=1)
+        br_ok += int(bool(br and br[0]["text"] == b))
+    assert br_ok >= 19, f"Wave cloud bridge failed: {br_ok}/20"
+    print(f"1) Directional (100 pairs): forward={fwd_ok}/20 (100%), reverse_false={rev_false}/20 (0%), 2-hop={tr_ok}/40, bridge={br_ok}/20 | write={t_write:.1f} ms, query={t_query:.2f} ms")
 
     # 2) Role binding (subject != object) — holds EVEN WITH semantic embedder!
     m_role = HolographicMemory(embedder=emb, size="medium", seed=7)

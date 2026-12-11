@@ -403,6 +403,98 @@ class HolographicMemory:
         u = self.lat.hop(cue)
         return (tot * u[self.lat.nbr]).sum(axis=1) / float(self.k)
 
+    def _bond_read_back(self, tot: np.ndarray, dst_wave: np.ndarray) -> np.ndarray:
+        """Обратное чтение причин из направленного тензора `tot (n, k)` без хранения `M^T`."""
+        contrib = np.conj(tot) * dst_wave[:, None]
+        out = np.zeros(self.n, dtype=np.complex64)
+        np.add.at(out, self.lat.nbr, contrib)
+        return out / float(self.k)
+
+    def bridge(
+        self,
+        a: str,
+        b: str,
+        *,
+        top_k: int = 5,
+        candidates: list[str] | None = None,
+        namespace: str | None = None,
+        include_global: bool = True,
+        min_score: float = 0.04,
+    ) -> list[dict[str, Any]]:
+        """Находит связующий мост `X` между мыслями `a` и `b` пересечением двух волновых облаков
+        (`M_dir + M_assoc` от `a` и `M_dir^T + M_assoc` от `b`; всё, связанное только с одной стороной, гасится)."""
+        za_dir = self.encode(a, role_weight=0.65, is_query=True, for_directed=True)
+        zb_dir = self.encode(b, role_weight=0.65, is_query=True, for_directed=True)
+        y_fwd = self._bond_read(self._dir_tot, za_dir)
+        u_bwd = self._bond_read_back(self._dir_tot, zb_dir)
+        yf_n = float(np.linalg.norm(y_fwd)) / np.sqrt(float(self.n))
+        ub_n = float(np.linalg.norm(u_bwd)) / np.sqrt(float(self.n))
+
+        ea = self._embed_one(a, is_query=True)
+        eb = self._embed_one(b, is_query=True)
+        za_sem = self.encode(a, role_weight=0.25, is_query=True, emb=ea)
+        zb_sem = self.encode(b, role_weight=0.25, is_query=True, emb=eb)
+        ya_ass = self._bond_read(self._assoc_tot, za_sem)
+        yb_ass = self._bond_read(self._assoc_tot, zb_sem)
+        ya_n = float(np.linalg.norm(ya_ass)) / np.sqrt(float(self.n))
+        yb_n = float(np.linalg.norm(yb_ass)) / np.sqrt(float(self.n))
+
+        exclude = {a.strip().lower(), b.strip().lower()}
+        results: list[dict[str, Any]] = []
+        if candidates is not None:
+            for cand in candidates:
+                if cand.strip().lower() in exclude:
+                    continue
+                zc_d = self.encode(cand, role_weight=0.65, for_directed=True)
+                uc_d = self.lat.hop(zc_d)
+                sd_a = max(0.0, float(np.real(np.vdot(zc_d, y_fwd))) / (self.n * yf_n)) if yf_n > 1e-9 else 0.0
+                sd_b = max(0.0, float(np.real(np.vdot(uc_d, u_bwd))) / (self.n * ub_n)) if ub_n > 1e-9 else 0.0
+                sc_d = float(np.sqrt(sd_a * sd_b))
+                ec = self._embed_one(cand, is_query=False)
+                zc_s = self.encode(cand, role_weight=0.25, emb=ec)
+                sa_s = max(0.0, 0.5 * float(ec @ ea) + (0.5 * float(np.real(np.vdot(zc_s, ya_ass))) / (self.n * ya_n) if ya_n > 1e-9 else 0.0))
+                sb_s = max(0.0, 0.5 * float(ec @ eb) + (0.5 * float(np.real(np.vdot(zc_s, yb_ass))) / (self.n * yb_n) if yb_n > 1e-9 else 0.0))
+                sc_a = float(np.sqrt(sa_s * sb_s))
+                sc = max(sc_d, 0.75 * sc_a) + 0.25 * min(sc_d, sc_a)
+                if sc >= float(min_score):
+                    results.append({"text": cand, "score": round(sc, 4), "from_a": round(max(sd_a, sa_s), 4), "to_b": round(max(sd_b, sb_s), 4)})
+            results.sort(key=lambda r: -r["score"])
+            return results[: int(top_k)]
+
+        if not self._items:
+            return []
+        allowed = ({str(namespace)} | ({"global"} if include_global else set())) if namespace is not None else None
+        W = np.stack(self._waves, axis=0)
+        E = np.stack(self._embs, axis=0)
+        y_fw = self._bond_read(self._dir_tot, za_sem)
+        u_bw = self._bond_read_back(self._dir_tot, zb_sem)
+        yfw_n = float(np.linalg.norm(y_fw)) / np.sqrt(float(self.n))
+        ubw_n = float(np.linalg.norm(u_bw)) / np.sqrt(float(self.n))
+        U_W = np.stack([self.lat.hop(w) for w in self._waves], axis=0)
+        sa_d = np.maximum(0.0, np.real(W.conj() @ y_fw) / (self.n * yfw_n)) if yfw_n > 1e-9 else np.zeros(len(self._items))
+        sb_d = np.maximum(0.0, np.real(U_W.conj() @ u_bw) / (self.n * ubw_n)) if ubw_n > 1e-9 else np.zeros(len(self._items))
+        sa_s = np.maximum(0.0, 0.55 * (E @ ea) + 0.45 * (np.real(W.conj() @ ya_ass) / (self.n * ya_n) if ya_n > 1e-9 else 0.0))
+        sb_s = np.maximum(0.0, 0.55 * (E @ eb) + 0.45 * (np.real(W.conj() @ yb_ass) / (self.n * yb_n) if yb_n > 1e-9 else 0.0))
+        sa, sb = np.maximum(sa_d, sa_s), np.maximum(sb_d, sb_s)
+        sc_all = np.sqrt(sa * sb) + 0.35 * np.sqrt(sa_d * sb_d)
+        for idx in np.argsort(-sc_all).tolist():
+            it = self._items[idx]
+            if it.text.strip().lower() in exclude:
+                continue
+            if allowed is not None and (it.meta or {}).get("ns", "default") not in allowed:
+                continue
+            sv = float(sc_all[idx])
+            if sv < float(min_score):
+                break
+            results.append({
+                "id": it.item_id, "text": it.text, "score": round(sv, 4),
+                "from_a": round(float(sa[idx]), 4), "to_b": round(float(sb[idx]), 4),
+                "namespace": (it.meta or {}).get("ns", "default"), "meta": it.meta,
+            })
+            if len(results) >= int(top_k):
+                break
+        return results
+
     def remember_pair(self, cause: str, effect: str, weight: float = 1.0) -> None:
         """Записывает направленную связь `cause → effect` в 10D кристалл `M_dir` (`A → B ≠ B → A`!)."""
         za = self.encode(cause, role_weight=0.65, for_directed=True)
@@ -746,10 +838,34 @@ class HolographicMemory:
             y_d = self._bond_read(self._dir_tot, q_role)
             yd_n = float(np.linalg.norm(y_d))
             if yd_n > 1e-9:
-                sc_dir = np.maximum(0.0, np.real(W.conj() @ y_d) / (self.n * max(yd_n / np.sqrt(self.n), 1e-9)))
+                sc_d1 = np.maximum(0.0, np.real(W.conj() @ y_d) / (self.n * max(yd_n / np.sqrt(self.n), 1e-9)))
+                # Автоматическая 2-шаговая волновая транзитивность (эмерджентно: подсвечивает следствия через 1 звено!)
+                y_d2 = self._bond_read(self._dir_tot, (y_d * (np.sqrt(float(self.n)) / yd_n)).astype(np.complex64))
+                yd2_n = float(np.linalg.norm(y_d2))
+                sc_d2 = (
+                    np.maximum(0.0, np.real(W.conj() @ y_d2) / (self.n * max(yd2_n / np.sqrt(self.n), 1e-9)))
+                    if yd2_n > 1e-9
+                    else 0.0
+                )
+                sc_dir = sc_d1 + 0.45 * sc_d2
+        # Эмерджентное пересечение двух облаков: если в запросе ≥2 положительных фокуса (напр. два независимых
+        # понятия `positive=["A", "B"]` без `negative`), волновые облака из `A` и `B` автоматически пересекаются!
+        sc_bridge = 0.0
+        if positive and len(positive) >= 2 and not negative:
+            ea_p = self._embed_one(positive[0], is_query=True)
+            eb_p = self._embed_one(positive[1], is_query=True)
+            za_p = self.encode(positive[0], role_weight=0.25, is_query=True, emb=ea_p)
+            zb_p = self.encode(positive[1], role_weight=0.25, is_query=True, emb=eb_p)
+            ya_p = self._bond_read(self._assoc_tot, za_p)
+            yb_p = self._bond_read(self._assoc_tot, zb_p)
+            yan = float(np.linalg.norm(ya_p)) / np.sqrt(float(self.n))
+            ybn = float(np.linalg.norm(yb_p)) / np.sqrt(float(self.n))
+            sa_p = np.maximum(0.0, 0.55 * (E @ ea_p) + 0.45 * (np.real(W.conj() @ ya_p) / (self.n * yan) if yan > 1e-9 else 0.0))
+            sb_p = np.maximum(0.0, 0.55 * (E @ eb_p) + 0.45 * (np.real(W.conj() @ yb_p) / (self.n * ybn) if ybn > 1e-9 else 0.0))
+            sc_bridge = np.sqrt(sa_p * sb_p)
         strength = np.asarray(self._strengths, dtype=np.float32)
         boost = np.minimum(1.35, 0.75 + 0.20 * np.log1p(np.maximum(strength, 0.0)))
-        score = (sc_direct + 0.35 * np.maximum(0.0, sc_assoc) + 0.25 * sc_dir) * boost
+        score = (sc_direct + 0.35 * np.maximum(0.0, sc_assoc) + 0.25 * sc_dir + 0.40 * sc_bridge) * boost
         if positive or negative:
             # композиция ищет остаток (аналогию d), а не сами термы запроса a/b/c
             qterms = {str(t).strip().lower() for t in (positive or []) + (negative or []) if t}
