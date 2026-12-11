@@ -8,7 +8,10 @@ import hashlib
 import json
 import os
 import re
+import signal
+import sys
 import threading
+import time
 import urllib.error
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -16,7 +19,13 @@ from pathlib import Path
 
 from .embedder import OpenAIEmbedder
 from .engine import MEMORY_PROFILES, HolographicMemory
-from .sleep_context import SleepContextManager, _msg_text, detect_upstream_context
+from .sleep_context import (
+    SleepContextManager,
+    _msg_text,
+    detect_chat_model,
+    detect_upstream_context,
+    probe_local_upstream,
+)
 from .visibility import response_visibility
 
 _CHAT_PATH_RE = re.compile(r"^/c/([^/]+)(/.*)$")
@@ -114,21 +123,77 @@ def make_handler(
     visibility_gate: float = 0.0,
     fallback_upstream: str = "",
     fallback_model: str = "",
+    auto_upstream: bool = False,
+    auto_context: bool = False,
+    compose_relational: bool = False,
+    compose_model: str = "",
+    embed_url_explicit: bool = False,
 ):
-    up = upstream.rstrip("/")
+    state = {
+        "up": upstream.rstrip("/") if upstream and upstream.lower() != "auto" else "",
+        "up_label": "",
+        "last_ctx_check": 0.0,
+        "compose_model": compose_model,
+    }
     fb_up = fallback_upstream.rstrip("/") if fallback_upstream else ""
     gate_thr = max(0.0, min(1.0, float(visibility_gate)))
     lock = threading.Lock()
     save_lock = threading.Lock()
+    state_lock = threading.Lock()
+
+    def _ensure_upstream(force_reprobe: bool = False) -> str:
+        """Авто-поиск локального сервера (LM Studio / Ollama / vLLM) + ленивый подхват контекста,
+        эмбеддера и модели для композиционного разложения без падения при старте."""
+        now = time.monotonic()
+        with state_lock:
+            cur = state["up"]
+            need_probe = (not cur) or (auto_upstream and force_reprobe)
+        if need_probe:
+            found, label = probe_local_upstream(api_key=api_key)
+            if found:
+                with state_lock:
+                    state["up"] = found
+                    state["up_label"] = label
+                    cur = found
+                if not embed_url_explicit and isinstance(ctx.memory.embedder, OpenAIEmbedder):
+                    ctx.memory.embedder.set_base_url(found)
+        if not cur:
+            return ""
+
+        with state_lock:
+            stale = (now - state["last_ctx_check"]) > 30.0 or force_reprobe
+        if stale:
+            got_any = False
+            if auto_context:
+                det = detect_upstream_context(cur, api_key=api_key, timeout=2.0)
+                if det is not None:
+                    got_any = True
+                    with lock:
+                        ctx.update_context_limit(det)
+            if compose_relational and ctx.relational_decomposer is None:
+                cmod = state["compose_model"] or detect_chat_model(cur, api_key=api_key, timeout=2.0)
+                if cmod:
+                    got_any = True
+                    with state_lock:
+                        state["compose_model"] = cmod
+                    with lock:
+                        ctx.relational_decomposer = make_llm_decomposer(cur, cmod, api_key=api_key)
+            if got_any:
+                with state_lock:
+                    state["last_ctx_check"] = now
+        return cur
+
+    def _save_sync():
+        if not save_path:
+            return
+        with save_lock:
+            with lock:
+                ctx.memory.save(save_path)
 
     def _save_async():
         if not save_path:
             return
-        def _run():
-            with save_lock:
-                with lock:
-                    ctx.memory.save(save_path)
-        threading.Thread(target=_run, daemon=True).start()
+        threading.Thread(target=_save_sync, daemon=True).start()
 
     class _Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -156,14 +221,22 @@ def make_handler(
         def do_GET(self):
             _chat_ns, clean_path = _split_chat_path(self.path)
             if clean_path.startswith(("/health", "/stats")):
+                up_now = _ensure_upstream(force_reprobe=False)
                 with lock:
                     st = ctx.stats()
+                st["upstream"] = up_now or "waiting"
                 return self._send_json(200, {"ok": True, "stats": st})
             if clean_path.startswith("/v1/"):
                 return self._proxy_passthrough("GET", None, clean_path)
             return self._send_json(404, {"error": "not found"})
 
         def _proxy_passthrough(self, method: str, payload: bytes | None, clean_path: str | None = None):
+            up = _ensure_upstream(force_reprobe=False) or _ensure_upstream(force_reprobe=True)
+            if not up:
+                return self._send_json(
+                    503,
+                    {"error": "no local LLM upstream found (start LM Studio :1234, Ollama :11434, or pass --upstream)"},
+                )
             p = clean_path if clean_path is not None else self.path
             rel = p[3:] if p.startswith("/v1") and up.endswith("/v1") else p
             hdrs = {"Authorization": self.headers.get("Authorization") or f"Bearer {api_key}"}
@@ -188,6 +261,9 @@ def make_handler(
                 self.end_headers()
                 self.wfile.write(raw)
             except Exception as e:
+                if auto_upstream:
+                    with state_lock:
+                        state["up"] = ""
                 self._send_json(502, {"error": f"upstream error: {e}"})
 
         def do_POST(self):
@@ -249,7 +325,7 @@ def make_handler(
             except urllib.error.HTTPError as e:
                 return int(e.code), e.read(), e.headers.get("Content-Type", "application/json")
 
-        def _handle_chat_gated(self, body: dict, ns: str | None, ns_store: str, auth: str):
+        def _handle_chat_gated(self, body: dict, ns: str | None, ns_store: str, auth: str, up: str):
             """Adaptive RAG + optional model cascade gated by top-2 logit visibility."""
             msgs_in = body.get("messages") or []
             base_fwd = dict(body)
@@ -257,8 +333,11 @@ def make_handler(
             if not base_fwd.get("model") and default_model:
                 base_fwd["model"] = default_model
 
-            with lock:
-                clean_msgs, _, _ = ctx.prepare_messages(msgs_in, namespace=ns, inject_memory=False)
+            try:
+                with lock:
+                    clean_msgs, _, _ = ctx.prepare_messages(msgs_in, namespace=ns, inject_memory=False)
+            except Exception as e:
+                return self._send_json(503, {"error": f"embedder unavailable: {e}"})
             p1_req = dict(base_fwd)
             p1_req["messages"] = clean_msgs
             p1_req["logprobs"] = True
@@ -267,6 +346,9 @@ def make_handler(
             try:
                 code, raw, ctype = self._call_upstream_json(up, p1_req, auth)
             except Exception as e:
+                if auto_upstream:
+                    with state_lock:
+                        state["up"] = ""
                 return self._send_json(502, {"error": f"upstream error: {e}"})
             if code != 200:
                 self.send_response(code)
@@ -338,15 +420,24 @@ def make_handler(
             return self._send_json(200, ans)
 
         def _handle_chat(self, body: dict, url_ns: str | None = None):
+            up = _ensure_upstream(force_reprobe=False) or _ensure_upstream(force_reprobe=True)
+            if not up:
+                return self._send_json(
+                    503,
+                    {"error": "no local LLM upstream found (start LM Studio :1234, Ollama :11434, or pass --upstream)"},
+                )
             msgs_in = body.get("messages") or []
             stream = bool(body.get("stream", False))
             ns = self._resolve_namespace(body, url_ns)
             ns_store = ns if ns else "global"
             auth = self.headers.get("Authorization") or f"Bearer {api_key}"
             if gate_thr > 0.0 and not stream:
-                return self._handle_chat_gated(body, ns, ns_store, auth)
-            with lock:
-                enriched, recalled, _meta = ctx.prepare_messages(msgs_in, namespace=ns)
+                return self._handle_chat_gated(body, ns, ns_store, auth, up)
+            try:
+                with lock:
+                    enriched, recalled, _meta = ctx.prepare_messages(msgs_in, namespace=ns)
+            except Exception as e:
+                return self._send_json(503, {"error": f"embedder unavailable: {e}"})
             fwd = dict(body)
             if not fwd.get("model") and default_model:
                 fwd["model"] = default_model
@@ -369,6 +460,9 @@ def make_handler(
                 self.wfile.write(raw)
                 return
             except Exception as e:
+                if auto_upstream:
+                    with state_lock:
+                        state["up"] = ""
                 return self._send_json(502, {"error": f"upstream error: {e}"})
 
             if stream:
@@ -417,23 +511,25 @@ def make_handler(
         def log_message(self, fmt, *args):
             return
 
+    _Handler._save_sync = staticmethod(_save_sync)  # type: ignore[attr-defined]
     return _Handler
 
 
 def main() -> int:
-    p = argparse.ArgumentParser(description="WaveMemory — Sleep-on-Overflow OpenAI-compatible proxy")
+    p = argparse.ArgumentParser(description="WaveMemory — zero-config Sleep-on-Overflow OpenAI-compatible proxy")
     p.add_argument("--host", default=os.environ.get("HOST", "127.0.0.1"))
     p.add_argument("--port", type=int, default=int(os.environ.get("PORT", "1235")))
-    p.add_argument("--upstream", default=os.environ.get("UPSTREAM", "http://127.0.0.1:1234/v1"))
+    p.add_argument("--upstream", default=os.environ.get("UPSTREAM", "auto"),
+                   help="Upstream OpenAI-compatible URL, or 'auto' (probes LM Studio :1234 -> Ollama :11434 -> vLLM :8000)")
     p.add_argument("--model", default=os.environ.get("MODEL", ""))
     p.add_argument("--api-key", default=os.environ.get("API_KEY", "lm-studio"))
     p.add_argument("--context", default=os.environ.get("CONTEXT", "auto"),
-                   help="Model context window in tokens, or 'auto' to detect from LM Studio / Ollama / vLLM")
+                   help="Model context window in tokens, or 'auto' to detect (and refresh) from LM Studio / Ollama / vLLM")
     p.add_argument("--size", default=os.environ.get("MEMORY_SIZE", "medium"), choices=list(MEMORY_PROFILES),
                    help="Memory size profile: small (~2.5MB), medium (~10MB), large (~40MB), xl (~120MB)")
     p.add_argument("--auto-grow", action="store_true",
                    default=os.environ.get("AUTO_GROW", "1").lower() in ("1", "true", "yes"),
-                   help="Auto-upgrade memory profile when 85%% full (default: enabled)")
+                   help="Auto-upgrade memory profile when ~85%% full (default: enabled)")
     p.add_argument("--no-auto-grow", dest="auto_grow", action="store_false")
     p.add_argument("--memory", default=os.environ.get("MEMORY_PATH", str(_default_memory_path())),
                    help="Path to persistent .wmem file (default: ~/.wavememory/mem.wmem)")
@@ -449,27 +545,50 @@ def main() -> int:
     p.add_argument("--embed-url", default=os.environ.get("EMBED_URL", ""),
                    help="Embeddings API base URL (defaults to --upstream /v1/embeddings)")
     p.add_argument("--embed-model", default=os.environ.get("EMBED_MODEL", "auto"),
-                   help="Embedding model ID or 'auto' to detect loaded embedding model (required)")
+                   help="Embedding model ID or 'auto' to detect loaded embedding model")
     p.add_argument("--embed-api-key", default=os.environ.get("EMBED_API_KEY", ""),
                    help="API key for --embed-url (defaults to --api-key)")
     p.add_argument("--compose-relational", action="store_true",
-                   default=os.environ.get("COMPOSE_RELATIONAL", "0") == "1",
-                   help="Decompose relational questions ('X but for Y') into compositional recall via the chat model")
+                   default=os.environ.get("COMPOSE_RELATIONAL", "1").lower() in ("1", "true", "yes"),
+                   help="Decompose relational questions ('X but for Y') into compositional recall via the chat model (default: enabled)")
+    p.add_argument("--no-compose-relational", dest="compose_relational", action="store_false",
+                   help="Disable automatic relational query decomposition")
     p.add_argument("--compose-model", default=os.environ.get("COMPOSE_MODEL", ""),
                    help="Chat model ID for --compose-relational (auto-detects a loaded chat model if omitted)")
     args = p.parse_args()
 
-    if str(args.context).lower() == "auto":
-        detected = detect_upstream_context(args.upstream, api_key=args.api_key)
+    auto_upstream = str(args.upstream).strip().lower() == "auto"
+    if auto_upstream:
+        found_up, up_label = probe_local_upstream(api_key=args.api_key)
+        resolved_up = found_up or ""
+        up_display = (
+            f"{resolved_up} (auto: {up_label})"
+            if resolved_up
+            else "auto (waiting for LM Studio :1234 / Ollama :11434 / vLLM :8000)"
+        )
+    else:
+        resolved_up = args.upstream.rstrip("/")
+        up_display = resolved_up
+
+    auto_context = str(args.context).lower() == "auto"
+    if auto_context:
+        detected = detect_upstream_context(resolved_up, api_key=args.api_key) if resolved_up else None
         ctx_limit = detected if detected is not None else 8192
-        ctx_src = "auto-detected" if detected is not None else "default fallback"
+        ctx_src = "auto-detected" if detected is not None else ("waiting for upstream" if not resolved_up else "default fallback")
     else:
         ctx_limit = max(512, int(args.context))
         ctx_src = "manual"
 
-    emb_url = args.embed_url or args.upstream
+    emb_url_explicit = bool(args.embed_url)
+    emb_url = args.embed_url or resolved_up or "http://127.0.0.1:1234/v1"
     emb_key = args.embed_api_key or args.api_key
-    embedder = OpenAIEmbedder(base_url=emb_url, model=args.embed_model, api_key=emb_key)
+    # Ленивый embedder: прокси стартует даже если LM Studio / Ollama откроют позже
+    embedder = OpenAIEmbedder(base_url=emb_url, model=args.embed_model, api_key=emb_key, lazy=True)
+    if resolved_up or emb_url_explicit:
+        try:
+            embedder.ensure_ready()
+        except Exception as e:
+            print(f"NOTE: embedder not ready yet ({e}) — will auto-connect on first request.")
 
     save_path = Path(args.memory).expanduser() if args.memory else None
     if save_path and save_path.exists():
@@ -481,67 +600,71 @@ def main() -> int:
     decomposer = None
     compose_info = ""
     if args.compose_relational:
-        cmodel = args.compose_model
-        if not cmodel:
-            try:
-                up = args.upstream.rstrip("/")
-                root = up[:-3] if up.endswith("/v1") else up
-                models = []
-                for murl in (f"{root}/api/v0/models", f"{up}/models"):
-                    try:
-                        hdr = {"Authorization": f"Bearer {args.api_key}"} if args.api_key else {}
-                        with urllib.request.urlopen(urllib.request.Request(murl, headers=hdr), timeout=4.0) as r:
-                            data = json.loads(r.read().decode("utf-8"))
-                        models = data.get("data") or data.get("models") or []
-                        if models:
-                            break
-                    except Exception:
-                        continue
-                for m in models:
-                    if not isinstance(m, dict):
-                        continue
-                    mid = str(m.get("id") or m.get("name") or "")
-                    typ = str(m.get("type", "")).lower()
-                    low = mid.lower()
-                    if mid and typ != "embeddings" and not any(k in low for k in ("embed", "nomic", "bge", "e5", "minilm", "mxbai", "gte")):
-                        cmodel = mid
-                        break
-            except Exception:
-                cmodel = ""
-        if cmodel:
-            decomposer = make_llm_decomposer(args.upstream, cmodel, api_key=args.api_key)
+        cmodel = args.compose_model or (detect_chat_model(resolved_up, api_key=args.api_key) if resolved_up else "")
+        if cmodel and resolved_up:
+            decomposer = make_llm_decomposer(resolved_up, cmodel, api_key=args.api_key)
             compose_info = f" | compose_relational={cmodel}"
         else:
-            print("WARNING: --compose-relational enabled but no chat model found; pass --compose-model. Composition disabled.")
+            compose_info = " | compose_relational=auto (lazy)"
 
     ctx = SleepContextManager(memory=mem, context_limit=ctx_limit, relational_decomposer=decomposer)
-    srv = ThreadingHTTPServer(
-        (args.host, args.port),
-        make_handler(
-            ctx,
-            args.upstream,
-            args.model,
-            args.api_key,
-            save_path,
-            isolate_chats=args.isolate_chats,
-            visibility_gate=args.visibility_gate,
-            fallback_upstream=args.fallback_upstream,
-            fallback_model=args.fallback_model,
-        ),
+    handler_cls = make_handler(
+        ctx,
+        resolved_up if resolved_up else "auto",
+        args.model,
+        args.api_key,
+        save_path,
+        isolate_chats=args.isolate_chats,
+        visibility_gate=args.visibility_gate,
+        fallback_upstream=args.fallback_upstream,
+        fallback_model=args.fallback_model,
+        auto_upstream=auto_upstream,
+        auto_context=auto_context,
+        compose_relational=bool(args.compose_relational),
+        compose_model=args.compose_model,
+        embed_url_explicit=embed_url_explicit,
     )
+    srv = ThreadingHTTPServer((args.host, args.port), handler_cls)
+
+    def _graceful_stop(signum=None, frame=None):
+        threading.Thread(target=srv.shutdown, daemon=True).start()
+
+    for sig in (signal.SIGINT, getattr(signal, "SIGTERM", None)):
+        if sig is not None:
+            try:
+                signal.signal(sig, _graceful_stop)
+            except Exception:
+                pass
+
     gate_info = (
         f" | visibility_gate={args.visibility_gate:.2f}"
         + (f" -> fallback={args.fallback_model or args.fallback_upstream}" if (args.fallback_model or args.fallback_upstream) else "")
         if args.visibility_gate > 0.0 else ""
     )
+    emb_display = (
+        f"{embedder.model} (dim={embedder.dim} @ {emb_url})"
+        if embedder.dim
+        else f"lazy (will auto-connect @ {emb_url})"
+    )
     print(
-        f"WaveMemory proxy listening on http://{args.host}:{args.port}/v1 -> {args.upstream}\n"
-        f"  embedder={embedder.model} (dim={embedder.dim} @ {emb_url})\n"
+        f"WaveMemory proxy listening on http://{args.host}:{args.port}/v1 -> {up_display}\n"
+        f"  embedder={emb_display}\n"
         f"  context={ctx_limit} tokens ({ctx_src}, fresh window={ctx.max_window_tokens}) | "
         f"memory={mem.size} ({mem.stats()['memory_kb']/1024:.1f} MB, auto_grow={mem.auto_grow}) | "
         f"chats={args.isolate_chats}{gate_info}{compose_info} | file={save_path}"
     )
-    srv.serve_forever()
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        srv.server_close()
+        if save_path:
+            try:
+                handler_cls._save_sync()
+                print(f"WaveMemory saved cleanly to {save_path} ({len(mem._items)} items).")
+            except Exception as e:
+                print(f"WARNING: failed to save memory on shutdown: {e}", file=sys.stderr)
     return 0
 
 

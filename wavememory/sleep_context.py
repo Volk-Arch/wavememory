@@ -58,10 +58,108 @@ def _msg_text(msg: dict[str, Any]) -> str:
     return str(c or "").strip()
 
 
+DEFAULT_UPSTREAMS: tuple[tuple[str, str], ...] = (
+    ("LM Studio", "http://127.0.0.1:1234/v1"),
+    ("Ollama", "http://127.0.0.1:11434/v1"),
+    ("vLLM", "http://127.0.0.1:8000/v1"),
+)
+
+
+def probe_local_upstream(
+    candidates: tuple[tuple[str, str], ...] = DEFAULT_UPSTREAMS,
+    api_key: str = "",
+    timeout: float = 0.5,
+) -> tuple[str | None, str]:
+    """Быстро и параллельно проверяет стандартные локальные серверы (LM Studio :1234 -> Ollama :11434 -> vLLM :8000).
+    Возвращает `(url, label)` или `(None, '')`, если ни один сервер ещё не запущен (всегда <= timeout)."""
+    import concurrent.futures
+    import socket
+    from urllib.parse import urlparse
+
+    headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
+
+    def _check_one(item: tuple[str, str]) -> tuple[str | None, str]:
+        label, url = item
+        up = url.rstrip("/")
+        p = urlparse(up)
+        host = p.hostname or "127.0.0.1"
+        port = p.port or (443 if p.scheme == "https" else 80)
+        try:
+            with socket.create_connection((host, port), timeout=min(0.25, timeout)):
+                pass
+        except OSError:
+            return None, ""
+        root = up[:-3] if up.endswith("/v1") else up
+        for probe_url in (f"{up}/models", f"{root}/api/tags"):
+            try:
+                req = urllib.request.Request(probe_url, headers=headers, method="GET")
+                with urllib.request.urlopen(req, timeout=timeout) as resp:
+                    if 200 <= resp.status < 300:
+                        return up, label
+            except Exception:
+                continue
+        return None, ""
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=len(candidates)) as ex:
+        results = list(ex.map(_check_one, candidates))
+    for url, label in results:
+        if url:
+            return url, label
+    return None, ""
+
+
+def _tcp_open(url: str, timeout: float = 0.25) -> bool:
+    import socket
+    from urllib.parse import urlparse
+    p = urlparse(url)
+    host = p.hostname or "127.0.0.1"
+    port = p.port or (443 if p.scheme == "https" else 80)
+    try:
+        with socket.create_connection((host, port), timeout=timeout):
+            return True
+    except OSError:
+        return False
+
+
+def detect_chat_model(upstream: str, api_key: str = "", timeout: float = 3.0) -> str:
+    """Находит загруженную chat-модель (не эмбеддер) на upstream-сервере."""
+    up = upstream.rstrip("/")
+    if not _tcp_open(up, timeout=min(0.3, timeout)):
+        return ""
+    root = up[:-3] if up.endswith("/v1") else up
+    headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
+    models = []
+    for murl in (f"{root}/api/v0/models", f"{up}/models"):
+        try:
+            with urllib.request.urlopen(urllib.request.Request(murl, headers=headers), timeout=timeout) as r:
+                data = json.loads(r.read().decode("utf-8"))
+            models = data.get("data") or data.get("models") or []
+            if models:
+                break
+        except Exception:
+            continue
+    emb_kw = ("embed", "nomic", "bge", "e5", "minilm", "mxbai", "gte")
+    # 1) Сначала загруженные модели (LM Studio state == "loaded")
+    for want_loaded in (True, False):
+        for m in models:
+            if not isinstance(m, dict):
+                continue
+            mid = str(m.get("id") or m.get("name") or "")
+            typ = str(m.get("type", "")).lower()
+            state = str(m.get("state", "")).lower()
+            if want_loaded and state and state != "loaded":
+                continue
+            if mid and typ != "embeddings" and not any(k in mid.lower() for k in emb_kw):
+                return mid
+    return ""
+
+
 def detect_upstream_context(upstream: str, api_key: str = "", timeout: float = 3.0) -> int | None:
     """Автоматически определяет размер контекстного окна модели у LM Studio / Ollama / vLLM / OpenAI.
     Возвращает число токенов (напр. 8192, 32768) или None, если сервер не сообщает метаданные."""
     up = upstream.rstrip("/")
+    if not _tcp_open(up, timeout=min(0.3, timeout)):
+        return None
     headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
     # 1) LM Studio / vLLM / OpenAI-compatible: GET /v1/models (и LM Studio /api/v0/models)
     root = up[:-3] if up.endswith("/v1") else up
@@ -144,6 +242,13 @@ class SleepContextManager:
         self._seen_fingerprints: set[str] = set()
         self.evicted_count = 0
         self.auto_sleeps = 0
+
+    def update_context_limit(self, new_limit: int) -> None:
+        """Плавно обновляет размер контекста, если пользователь переключил модель в LM Studio / Ollama."""
+        nl = max(256, int(new_limit))
+        if nl != self.context_limit:
+            self.context_limit = nl
+            self.max_window_tokens = max(192, int(self.context_limit * 0.48))
 
     def window_tokens(self) -> int:
         return sum(estimate_tokens(m.get("content", "")) + 4 for m in self.window)

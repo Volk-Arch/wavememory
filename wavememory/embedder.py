@@ -72,7 +72,10 @@ def detect_embedding_model(base_url: str, api_key: str = "local", timeout: float
 
 
 class OpenAIEmbedder:
-    """Клиент `/v1/embeddings` для LM Studio, Ollama, vLLM и OpenAI (stdlib + NumPy)."""
+    """Клиент `/v1/embeddings` для LM Studio, Ollama, vLLM и OpenAI (stdlib + NumPy).
+    При `lazy=True` не обращается к серверу в `__init__` — подключается при первом `embed()`
+    (позволяет запускать прокси раньше, чем открыт LM Studio / Ollama).
+    """
 
     def __init__(
         self,
@@ -82,7 +85,25 @@ class OpenAIEmbedder:
         timeout: float = 30.0,
         query_prefix: str = "",
         doc_prefix: str = "",
+        lazy: bool = False,
     ):
+        self.api_key = api_key
+        self.timeout = float(timeout)
+        self._model_arg = str(model or "auto")
+        self._user_query_prefix = query_prefix
+        self._user_doc_prefix = doc_prefix
+        self._lazy = bool(lazy)
+        self._cache: dict[tuple[bool, str], np.ndarray] = {}
+        self.model: str = "" if self._model_arg.lower() == "auto" else self._model_arg
+        self.query_prefix = query_prefix
+        self.doc_prefix = doc_prefix
+        self.dim: int | None = None
+        self.set_base_url(base_url)
+
+        if not self._lazy:
+            self.ensure_ready()
+
+    def set_base_url(self, base_url: str) -> None:
         base = base_url.rstrip("/")
         if base.endswith("/embeddings"):
             self.endpoint = base
@@ -93,41 +114,56 @@ class OpenAIEmbedder:
         else:
             self.endpoint = f"{base}/v1/embeddings"
             root_v1 = f"{base}/v1"
+        old = getattr(self, "base_url", None)
         self.base_url = root_v1
-        self.api_key = api_key
-        self.timeout = float(timeout)
+        if old is not None and old != root_v1 and self._model_arg.lower() == "auto":
+            self.model = ""
 
-        resolved = str(model or "auto")
-        if resolved.lower() == "auto":
-            found = detect_embedding_model(root_v1, api_key=api_key, timeout=min(5.0, self.timeout))
+    def _apply_prefixes(self) -> None:
+        qp, dp = self._user_query_prefix, self._user_doc_prefix
+        if not qp and not dp and self.model:
+            low = self.model.lower()
+            if "nomic" in low:
+                qp, dp = "search_query: ", "search_document: "
+            elif "e5" in low:
+                qp, dp = "query: ", "passage: "
+        self.query_prefix = qp
+        self.doc_prefix = dp
+
+    def ensure_ready(self) -> int:
+        if not self.model:
+            found = detect_embedding_model(self.base_url, api_key=self.api_key, timeout=min(5.0, self.timeout))
             if not found:
                 raise RuntimeError(
-                    f"No embedding model found at {root_v1}. "
+                    f"No embedding model found at {self.base_url}. "
                     "Load an embedding model (e.g. nomic-embed-text in LM Studio or Ollama) "
                     "or pass embed_model='...' explicitly."
                 )
-            resolved = found
-        self.model = resolved
+            self.model = found
+        self._apply_prefixes()
+        if self.dim is None:
+            probe = self._post_embed(["ok"], is_query=False)
+            self.dim = int(probe.shape[1])
+        return int(self.dim)
 
-        low = self.model.lower()
-        if not query_prefix and not doc_prefix:
-            if "nomic" in low:
-                query_prefix = "search_query: "
-                doc_prefix = "search_document: "
-            elif "e5" in low:
-                query_prefix = "query: "
-                doc_prefix = "passage: "
-        self.query_prefix = query_prefix
-        self.doc_prefix = doc_prefix
-        self._cache: dict[tuple[bool, str], np.ndarray] = {}
-
-        probe = self.embed(["ok"], is_query=False)
-        self.dim = int(probe.shape[1])
+    def _post_embed(self, texts: Sequence[str], *, is_query: bool = False) -> np.ndarray:
+        prefix = self.query_prefix if is_query else self.doc_prefix
+        inp = [f"{prefix}{t}" if prefix else t for t in texts]
+        payload = json.dumps({"model": self.model, "input": inp}, ensure_ascii=False).encode("utf-8")
+        headers = {"Content-Type": "application/json"}
+        if self.api_key:
+            headers["Authorization"] = f"Bearer {self.api_key}"
+        req = urllib.request.Request(self.endpoint, data=payload, headers=headers)
+        with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        rows = sorted(data.get("data", []), key=lambda r: int(r.get("index", 0)))
+        return _l2_normalize(np.asarray([r["embedding"] for r in rows], dtype=np.float32))
 
     def embed(self, texts: Sequence[str], *, is_query: bool = False) -> np.ndarray:
         if not texts:
-            return np.zeros((0, getattr(self, "dim", 0)), dtype=np.float32)
-        prefix = self.query_prefix if is_query else self.doc_prefix
+            return np.zeros((0, int(self.dim or 0)), dtype=np.float32)
+        if not self.model or self.dim is None:
+            self.ensure_ready()
         out: list[np.ndarray | None] = [None] * len(texts)
         missing_idx: list[int] = []
         missing_txt: list[str] = []
@@ -139,17 +175,11 @@ class OpenAIEmbedder:
                 out[i] = hit
             else:
                 missing_idx.append(i)
-                missing_txt.append(f"{prefix}{s}" if prefix else s)
+                missing_txt.append(s)
         if missing_txt:
-            payload = json.dumps({"model": self.model, "input": missing_txt}, ensure_ascii=False).encode("utf-8")
-            headers = {"Content-Type": "application/json"}
-            if self.api_key:
-                headers["Authorization"] = f"Bearer {self.api_key}"
-            req = urllib.request.Request(self.endpoint, data=payload, headers=headers)
-            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
-                data = json.loads(resp.read().decode("utf-8"))
-            rows = sorted(data.get("data", []), key=lambda r: int(r.get("index", 0)))
-            vecs = _l2_normalize(np.asarray([r["embedding"] for r in rows], dtype=np.float32))
+            vecs = self._post_embed(missing_txt, is_query=is_query)
+            if self.dim is None:
+                self.dim = int(vecs.shape[1])
             for idx, v in zip(missing_idx, vecs):
                 out[idx] = v
                 if len(self._cache) < 8192:

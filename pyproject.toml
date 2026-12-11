@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "wavememory"
-version = "0.2.3"
+version = "0.2.4"
 description = "Semantic + O(1) directional holographic memory & Sleep-on-Overflow OpenAI proxy for local LLMs (LM Studio / Ollama) — 10 MB RAM, NumPy only"
 readme = "README.md"
 license = "Apache-2.0"

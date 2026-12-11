@@ -276,11 +276,16 @@ class HolographicMemory:
     def _init_projections(self) -> None:
         rng = np.random.default_rng((self.seed * 2654435761 ^ 0x51A7F3) & 0xFFFFFFFF)
         self._role_phi = np.exp(1j * TWO_PI * rng.random(self.n)).astype(np.complex64)
-        # Фиксированная случайная RFF-проекция из пространства эмбеддера (D -> N) для мягкого фазового ядра
-        r_rng = np.random.default_rng((self.seed * 1140071481 ^ 0x9E3779B9) & 0xFFFFFFFF)
-        self._rff_R = (r_rng.standard_normal((int(self.embedder.dim), self.n)) * self.rff_sigma).astype(np.float32)
+        self._rff_R: np.ndarray | None = None
+        edim = getattr(self.embedder, "dim", None)
+        if edim is not None and int(edim) > 0:
+            self._build_rff(int(edim))
         self._role_cache: dict[int, np.ndarray] = {}
         self._tok_cache: dict[str, np.ndarray] = {}
+
+    def _build_rff(self, dim: int) -> None:
+        r_rng = np.random.default_rng((self.seed * 1140071481 ^ 0x9E3779B9) & 0xFFFFFFFF)
+        self._rff_R = (r_rng.standard_normal((int(dim), self.n)) * self.rff_sigma).astype(np.float32)
 
     def _token_wave(self, token: str) -> np.ndarray:
         s = _stem(token.lower())
@@ -310,7 +315,10 @@ class HolographicMemory:
         - `sharp=True` (направленные связи `M_dir`): Dentate Gyrus 2-го порядка `z * roll(z, phi)`
           убирает общий фон шаблонных пар и делает ключи квази-ортогональными.
         """
-        z = np.exp(1j * (emb.astype(np.float32) @ self._rff_R)).astype(np.complex64)
+        e = emb.astype(np.float32)
+        if self._rff_R is None or self._rff_R.shape[0] != int(e.shape[-1]):
+            self._build_rff(int(e.shape[-1]))
+        z = np.exp(1j * (e @ self._rff_R)).astype(np.complex64)
         if sharp:
             shift = int(round(self.n / 1.618033988749895))
             z = (z * np.roll(z, shift)).astype(np.complex64)
@@ -950,12 +958,15 @@ class HolographicMemory:
         }
 
     def stats(self) -> dict[str, Any]:
+        edim = getattr(self.embedder, "dim", None)
+        if edim is None and self._embs:
+            edim = int(self._embs[0].shape[-1])
         return {
             "size": self.size, "n_units": self.n, "k_bonds": self.k,
             "items": len(self._items), "max_items": self.max_items,
             "auto_grow": self.auto_grow,
-            "embed_model": getattr(self.embedder, "model", "custom"),
-            "embed_dim": int(self.embedder.dim),
+            "embed_model": getattr(self.embedder, "model", "") or "pending",
+            "embed_dim": int(edim or 0),
             "sleep_cycles": self._sleep_cycles, "pressure": round(self._pressure, 2),
             "memory_kb": round((self.M_dir.nbytes + self.M_assoc.nbytes) / 1024.0, 1),
         }
@@ -964,12 +975,16 @@ class HolographicMemory:
         """Сохраняет всю память в компактный ZIP-файл `.wmem` (float16 комплексные связи + эмбеддинги)."""
         target = Path(path)
         target.parent.mkdir(parents=True, exist_ok=True)
+        edim = getattr(self.embedder, "dim", None)
+        if edim is None and self._embs:
+            edim = int(self._embs[0].shape[-1])
+        edim_i = int(edim or 0)
         meta = {
             "size": self.size, "n": self.n, "k": self.k, "seed": self.seed,
             "max_items": self.max_items, "auto_grow": self.auto_grow,
             "semantic_weight": self.semantic_weight, "rff_sigma": self.rff_sigma,
-            "embed_model": getattr(self.embedder, "model", "custom"),
-            "embed_dim": int(self.embedder.dim),
+            "embed_model": getattr(self.embedder, "model", "") or "custom",
+            "embed_dim": edim_i,
             "next_id": self._next_id, "sleep_cycles": self._sleep_cycles, "pressure": self._pressure,
             "items": [
                 {"id": it.item_id, "text": it.text, "role": it.role, "salience": it.salience,
@@ -977,22 +992,26 @@ class HolographicMemory:
                 for it, st in zip(self._items, self._strengths)
             ],
         }
-        with zipfile.ZipFile(target, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
+        tmp = target.with_suffix(target.suffix + ".tmp")
+        with zipfile.ZipFile(tmp, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
             zf.writestr("meta.json", json.dumps(meta, ensure_ascii=False).encode("utf-8"))
             for name, arr in (("M_dir_re", self.M_dir.real), ("M_dir_im", self.M_dir.imag),
                               ("M_assoc_re", self.M_assoc.real), ("M_assoc_im", self.M_assoc.imag)):
                 buf = io.BytesIO()
                 np.save(buf, arr.astype(np.float16), allow_pickle=False)
                 zf.writestr(f"{name}.npy", buf.getvalue())
-            emb_arr = np.stack(self._embs, axis=0).astype(np.float16) if self._embs else np.zeros((0, int(self.embedder.dim)), dtype=np.float16)
+            emb_arr = np.stack(self._embs, axis=0).astype(np.float16) if self._embs else np.zeros((0, edim_i), dtype=np.float16)
             buf = io.BytesIO()
             np.save(buf, emb_arr, allow_pickle=False)
             zf.writestr("item_embs.npy", buf.getvalue())
+        tmp.replace(target)
         return int(target.stat().st_size)
 
     @classmethod
     def load(cls, path: str | Path, embedder: Any) -> "HolographicMemory":
-        """Загружает `.wmem` файл и восстанавливает память и эпизоды с привязкой к `embedder`."""
+        """Загружает `.wmem` файл и восстанавливает память и эпизоды с привязкой к `embedder`.
+        Поддерживает lazy-эмбеддер (dim=None): восстанавливает сохранённые матрицы и эмбеддинги
+        без обращения к серверу до первого реального запроса."""
         emb_obj = coerce_embedder(embedder)
         with zipfile.ZipFile(Path(path), "r") as zf:
             meta = json.loads(zf.read("meta.json").decode("utf-8"))
@@ -1008,12 +1027,16 @@ class HolographicMemory:
             inst._sleep_cycles = int(meta["sleep_cycles"])
             inst._pressure = float(meta["pressure"])
             ld = lambda k: np.load(io.BytesIO(zf.read(f"{k}.npy")), allow_pickle=False).astype(np.float32)  # noqa: E731
+            cur_dim = getattr(emb_obj, "dim", None)
+            cur_model = getattr(emb_obj, "model", "")
+            lazy_restore = "item_embs.npy" in zf.namelist() and cur_dim is None
             same_emb = (
                 "item_embs.npy" in zf.namelist()
-                and int(meta.get("embed_dim", -1)) == int(emb_obj.dim)
-                and meta.get("embed_model") == getattr(emb_obj, "model", "custom")
+                and cur_dim is not None
+                and int(meta.get("embed_dim", -1)) == int(cur_dim)
+                and meta.get("embed_model") == (cur_model or "custom")
             )
-            if same_emb:
+            if same_emb or lazy_restore:
                 inst.M_dir[:] = ld("M_dir_re") + 1j * ld("M_dir_im")
                 inst.M_assoc[:] = ld("M_assoc_re") + 1j * ld("M_assoc_im")
                 inst._dir_tot = np.tensordot(inst._C, inst.M_dir, axes=([0], [0])).astype(np.complex64)

@@ -45,9 +45,10 @@ python -m wavememory.bench
 У вас уже запущен **LM Studio** (`http://127.0.0.1:1234/v1` с чат-моделью + эмбеддером вроде `nomic-embed-text`) или **Ollama** (`http://127.0.0.1:11434/v1`)?
 
 ```bash
-# 1. Запустите прокси (сам определит И контекст чат-модели, И загруженный эмбеддер!)
-wavememory-proxy --port 1235 --upstream http://127.0.0.1:1234/v1
-# (или укажите отдельный сервер эмбеддингов: --embed-url http://127.0.0.1:11434/v1 --embed-model nomic-embed-text)
+# 1. Запустите прокси ВООБЩЕ БЕЗ ФЛАГОВ — сам найдёт LM Studio / Ollama / vLLM,
+#    контекст, эмбеддер и авто-композицию (стартует лениво, даже если запустить раньше LM Studio!)
+wavememory-proxy
+# (или укажите адрес явно: wavememory-proxy --port 1235 --upstream http://127.0.0.1:1234/v1)
 ```
 
 **2. Поменяйте `base_url`** в клиенте (Open WebUI, Cline, Continue, ChatBox, OpenAI SDK) на `http://127.0.0.1:1235/v1`.
@@ -107,7 +108,7 @@ curl http://127.0.0.1:1235/v1/chat/completions \
 |---|---|---|---|
 | `--host` | `HOST` | `127.0.0.1` | Адрес привязки (`0.0.0.0` для LAN / Docker) |
 | `--port` | `PORT` | `1235` | Порт прокси |
-| `--upstream` | `UPSTREAM` | `http://127.0.0.1:1234/v1` | OpenAI-совместимый сервер (LM Studio, Ollama, vLLM, OpenAI) |
+| `--upstream` | `UPSTREAM` | `auto` | OpenAI-совместимый сервер или `auto` (сам находит LM Studio `:1234` → Ollama `:11434` → vLLM `:8000`; стартует лениво, даже если сервер открыть позже) |
 | `--embed-url` | `EMBED_URL` | *как `--upstream`* | OpenAI-совместимый сервер `/v1/embeddings` (LM Studio / Ollama / OpenAI) |
 | `--embed-model` | `EMBED_MODEL` | `auto` | ID модели эмбеддингов (`auto` сам выбирает загруженный эмбеддер вроде `nomic-embed-text`) |
 | `--embed-api-key` | `EMBED_API_KEY` | *как `--api-key`* | Bearer-токен для `--embed-url`, если он отделён от `--upstream` |
@@ -121,7 +122,7 @@ curl http://127.0.0.1:1235/v1/chat/completions \
 | `--visibility-gate` | `VISIBILITY_GATE` | `0.0` *(выкл)* | Опциональный порог видности по `top-2` логитам в `(0, 1)` (напр. `0.95`) для Adaptive RAG: пропускает память при уверенном ответе (`V_min = 1 - exp(-(z1 - z2))`), подключает WaveMemory при сомнении (без `stream`) |
 | `--fallback-upstream` | `FALLBACK_UPSTREAM` | `""` | Опциональный URL более сильной модели для эскалации, если `V_min` остаётся ниже порога после памяти |
 | `--fallback-model` | `FALLBACK_MODEL` | `""` | Опциональный ID более сильной модели для эскалации при провале `V_min` |
-| `--compose-relational` | `COMPOSE_RELATIONAL` | `0` *(выкл)* | Раскладывать реляционные вопросы («X, но для Y») в композиционный `recall(positive, negative)` через chat-модель — нативная аналогия, без отдельного вызова |
+| `--compose-relational` / `--no-compose-relational` | `COMPOSE_RELATIONAL` | `1` *(вкл)* | Автоматически раскладывать реляционные вопросы («X, но для Y») в композиционный `recall(positive, negative)` через chat-модель (нулевые накладные расходы на обычных вопросах) |
 | `--compose-model` | `COMPOSE_MODEL` | `""` *(авто)* | ID chat-модели для `--compose-relational` (автодетект загруженной chat-модели, если не задан) |
 
 ### Профили размера памяти (`--size`)

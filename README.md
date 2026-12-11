@@ -45,9 +45,10 @@ Requirements: Python `>= 3.10`, `numpy >= 1.24`, `scipy >= 1.10`, plus an embedd
 Already running **LM Studio** (`http://127.0.0.1:1234/v1` with a chat model + an embedding model like `nomic-embed-text`) or **Ollama** (`http://127.0.0.1:11434/v1`)?
 
 ```bash
-# 1. Start WaveMemory proxy (auto-detects BOTH your chat context limit and your embedding model!)
-wavememory-proxy --port 1235 --upstream http://127.0.0.1:1234/v1
-# (or point to a separate embedding server: --embed-url http://127.0.0.1:11434/v1 --embed-model nomic-embed-text)
+# 1. Start WaveMemory proxy with ZERO flags — auto-detects LM Studio / Ollama / vLLM,
+#    context length, embedding model, and relational decomposition (starts lazily even if opened first!)
+wavememory-proxy
+# (or pass explicit URLs if needed: wavememory-proxy --port 1235 --upstream http://127.0.0.1:1234/v1)
 ```
 
 **2. Change `base_url`** in your client (Open WebUI, Cline, Continue, ChatBox, OpenAI SDK) to `http://127.0.0.1:1235/v1`.
@@ -107,7 +108,7 @@ Want to test live long-term memory right away without configuring any GUI client
 |---|---|---|---|
 | `--host` | `HOST` | `127.0.0.1` | Bind address (`0.0.0.0` for LAN / Docker) |
 | `--port` | `PORT` | `1235` | Proxy listening port |
-| `--upstream` | `UPSTREAM` | `http://127.0.0.1:1234/v1` | Upstream OpenAI-compatible server (LM Studio, Ollama, vLLM, OpenAI) |
+| `--upstream` | `UPSTREAM` | `auto` | Upstream OpenAI-compatible server, or `auto` (auto-probes LM Studio `:1234` → Ollama `:11434` → vLLM `:8000`; starts lazily even if opened later) |
 | `--embed-url` | `EMBED_URL` | *same as `--upstream`* | OpenAI-compatible `/v1/embeddings` server (LM Studio / Ollama / OpenAI) |
 | `--embed-model` | `EMBED_MODEL` | `auto` | Embedding model ID (`auto` picks a loaded embedding model such as `nomic-embed-text`) |
 | `--embed-api-key` | `EMBED_API_KEY` | *same as `--api-key`* | Bearer token for `--embed-url` if separate from `--upstream` |
@@ -121,7 +122,7 @@ Want to test live long-term memory right away without configuring any GUI client
 | `--visibility-gate` | `VISIBILITY_GATE` | `0.0` *(off)* | Optional top-2 logit visibility threshold in `(0, 1)` (e.g. `0.95`) for Adaptive RAG: skips memory injection when `V_min = 1 - exp(-(z1 - z2))` is confident, triggers WaveMemory when uncertain (non-streaming) |
 | `--fallback-upstream` | `FALLBACK_UPSTREAM` | `""` | Optional stronger upstream URL when visibility stays below `--visibility-gate` even after memory recall |
 | `--fallback-model` | `FALLBACK_MODEL` | `""` | Optional stronger model ID to escalate to when visibility stays below `--visibility-gate` |
-| `--compose-relational` | `COMPOSE_RELATIONAL` | `0` *(off)* | Decompose relational questions («X but for Y») into compositional `recall(positive, negative)` via the chat model — native analogy, no separate call |
+| `--compose-relational` / `--no-compose-relational` | `COMPOSE_RELATIONAL` | `1` *(on)* | Automatically decompose relational questions («X but for Y») into compositional `recall(positive, negative)` via the chat model (zero overhead on ordinary questions) |
 | `--compose-model` | `COMPOSE_MODEL` | `""` *(auto)* | Chat model ID for `--compose-relational` (auto-detects a loaded chat model if omitted) |
 
 ### Memory Profiles (`--size`)
