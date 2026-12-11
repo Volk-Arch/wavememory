@@ -172,9 +172,11 @@ mem = HolographicMemory(
     seed=42,
 )
 
-# Directional causal links: A -> B != B -> A
+# Directional causal links: A -> B != B -> A (and multi-hop wave transitivity via steps=2)
 mem.remember_pair("low tide in the bay", "flat boats glide over shallow water")
+mem.remember_pair("flat boats glide over shallow water", "salt gatherers reach the far reef")
 print(mem.predict_next("low tide in the bay", ["flat boats glide over shallow water"]))
+print(mem.predict_next("low tide in the bay", ["salt gatherers reach the far reef", "storm alert"], steps=2))
 
 # Role-aware episodes with optional namespace isolation
 mem.add("Important: project Aurora-9 deadline is Friday", salience=1.8, namespace="work")

@@ -410,15 +410,31 @@ class HolographicMemory:
         self._bond_write(self.M_dir, self._dir_tot, za, zb, weight=weight)
         self._pressure += float(weight)
 
-    def predict_next(self, cause: str, candidates: list[str], top_k: int = 3) -> list[tuple[str, float]]:
-        """Направленный запрос `cause → ?` через 10D кристалл `M_dir` (обратный `effect → cause` даёт ~0!)."""
+    def predict_next(
+        self,
+        cause: str,
+        candidates: list[str],
+        top_k: int = 3,
+        *,
+        steps: int = 1,
+    ) -> list[tuple[str, float]]:
+        """Направленный запрос `cause → ?` через 10D кристалл `M_dir` (обратный `effect → cause` даёт ~0!).
+
+        При `steps >= 2` выполняет волновую транзитивность `M_dir^steps(z)` напрямую в волновом
+        пространстве без декодирования промежуточных узлов (`A → B → C` за `steps=2`, уверенно до 2–3 шагов).
+        """
         if not candidates:
             return []
-        za = self.encode(cause, role_weight=0.65, is_query=True, for_directed=True)
-        y = self._bond_read(self._dir_tot, za)
-        yn = float(np.linalg.norm(y))
-        if yn <= 1e-9:
-            return []
+        n_steps = max(1, int(steps))
+        y = self.encode(cause, role_weight=0.65, is_query=True, for_directed=True)
+        yn = 0.0
+        for step in range(n_steps):
+            y = self._bond_read(self._dir_tot, y)
+            yn = float(np.linalg.norm(y))
+            if yn <= 1e-9:
+                return []
+            if step + 1 < n_steps:
+                y = (y * (np.sqrt(float(self.n)) / yn)).astype(np.complex64)
         scored = []
         for cand in candidates:
             zb = self.encode(cand, role_weight=0.65, for_directed=True)
@@ -433,18 +449,17 @@ class HolographicMemory:
         candidates: list[str],
         threshold: float = 0.5,
         top_k: int = 3,
+        *,
+        steps: int = 1,
     ) -> dict[str, Any]:
         """`predict_next` с уверенностью и отказом по видности (visibility-based abstain).
 
         Уверенность — нормированный зазор `norm = (top1 - top2) / top1` (интерферометрическая
         видность кристалла): большой зазор = сигнал торчит над шумом = «уверен». При
         `norm < threshold` возвращает `abstain=True` и `answer=None` («не уверен»).
-        По качеству отказа сравнимо с softmax от score кандидатов (замер: AURC 0.0022 против
-        0.0021 у лучшего softmax) — другой источник (физика, не математика), не превосходство;
-        плюс видности не нужна температура. Порог 0.5 универсален по размерам: ~100% точность
-        отвеченного при покрытии ~0.5 (уникальные токены и реальный текст, small…xl).
+        Поддерживает `steps >= 2` для волновой транзитивности `M_dir^steps`.
         """
-        top = self.predict_next(cause, candidates, top_k=max(2, int(top_k)))
+        top = self.predict_next(cause, candidates, top_k=max(2, int(top_k)), steps=steps)
         if not top:
             return {"answer": None, "confidence": 0.0, "abstain": True, "top": []}
         s1 = float(top[0][1])

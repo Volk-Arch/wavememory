@@ -82,7 +82,20 @@ def main() -> int:
         rev_false += int(bool(tr and tr[0][0] == a and tr[0][1] > 0.15))
     t_query = (time.perf_counter() - t0) / 20 * 1000
     assert fwd_ok == 20 and rev_false == 0
-    print(f"1) Directional (100 pairs): forward={fwd_ok}/20 (100%), reverse_false={rev_false}/20 (0%) | write={t_write:.1f} ms, query={t_query:.2f} ms")
+    # 1b) 2-hop wave transitivity (A -> B -> C without decoding B!)
+    m_tr = HolographicMemory(embedder=emb, size="medium", seed=11)
+    chains = [(f"hopA_{i} alpha_{i}", f"hopB_{i} mid_{i}", f"hopC_{i} dest_{i}") for i in range(40)]
+    for a, b, c in chains:
+        m_tr.remember_pair(a, b)
+        m_tr.remember_pair(b, c)
+    tr_ok = 0
+    tr_rng = np.random.default_rng(11)
+    for i, (a, _b, c) in enumerate(chains):
+        others = [chains[j][2] for j in tr_rng.choice([j for j in range(40) if j != i], size=5, replace=False)]
+        top2 = m_tr.predict_next(a, [c] + others, top_k=1, steps=2)
+        tr_ok += int(bool(top2 and top2[0][0] == c))
+    assert tr_ok >= 38, f"2-hop wave transitivity failed: {tr_ok}/40"
+    print(f"1) Directional (100 pairs): forward={fwd_ok}/20 (100%), reverse_false={rev_false}/20 (0%), 2-hop transitivity={tr_ok}/40 | write={t_write:.1f} ms, query={t_query:.2f} ms")
 
     # 2) Role binding (subject != object) — holds EVEN WITH semantic embedder!
     m_role = HolographicMemory(embedder=emb, size="medium", seed=7)
