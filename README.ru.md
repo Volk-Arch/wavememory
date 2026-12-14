@@ -34,6 +34,10 @@ pip install .
 # Проверка установки
 python -m wavememory.bench
 # или: wavememory-bench
+
+# Интерактивная песочница для общения напрямую с памятью (БЕЗ LLM, работает и офлайн!)
+wavememory-shell --offline
+# или с локальным эмбеддером LM Studio / Ollama: wavememory-shell
 ```
 
 Требования: Python `>= 3.10`, `numpy >= 1.24`, `scipy >= 1.10`, плюс загруженная модель эмбеддингов в LM Studio / Ollama / OpenAI (например `nomic-embed-text`) или своя функция `embedder(texts) -> np.ndarray`. Без PyTorch и векторных БД.

@@ -14,7 +14,7 @@ from __future__ import annotations
 
 from .embedder import CallableEmbedder, OpenAIEmbedder, coerce_embedder, detect_embedding_model
 from .engine import MEMORY_PROFILES, HolographicMemory, chunk_text
-from .sleep_context import EndlessChat, SleepContextManager
+from .sleep_context import EndlessChat, SleepContextManager, estimate_salience
 from .visibility import fast_decode_step, logit_visibility, response_visibility
 
 __all__ = [
@@ -25,10 +25,11 @@ __all__ = [
     "coerce_embedder",
     "detect_embedding_model",
     "SleepContextManager",
+    "estimate_salience",
     "EndlessChat",
     "chunk_text",
     "logit_visibility",
     "response_visibility",
     "fast_decode_step",
 ]
-__version__ = "0.2.4"
+__version__ = "0.2.5"

@@ -34,6 +34,10 @@ pip install .
 # Verify installation
 python -m wavememory.bench
 # or: wavememory-bench
+
+# Interactive sandbox directly with memory (NO LLM needed, works offline too!)
+wavememory-shell --offline
+# or with your local LM Studio / Ollama embedder: wavememory-shell
 ```
 
 Requirements: Python `>= 3.10`, `numpy >= 1.24`, `scipy >= 1.10`, plus an embedding model loaded in LM Studio / Ollama / OpenAI (e.g. `nomic-embed-text`) or any custom `embedder(texts) -> np.ndarray` callable. No PyTorch, no vector DB.

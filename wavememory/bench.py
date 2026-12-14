@@ -117,17 +117,27 @@ def main() -> int:
     assert r1[0]["score"] > r1[1]["score"] + 0.03 and r2[0]["score"] > r2[1]["score"] + 0.03
     print(f"2) Role binding PASS: q1='{r1[0]['text']}' ({r1[0]['score']} vs {r1[1]['score']}) | q2='{r2[0]['text']}' ({r2[0]['score']} vs {r2[1]['score']})")
 
-    # 3) Sleep consolidation + paraphrase recall
+    # 3) Sleep consolidation + episodic buffer + reconsolidation on recall + paraphrase recall
     m_sleep = HolographicMemory(embedder=emb, size="medium", seed=9)
     m_sleep.add("Important: lighthouse launch code is northern amethyst 742", salience=1.8)
     m_sleep.add("Important: lighthouse launch code is northern amethyst 742", salience=1.8)
+    m_sleep.add("We moved our primary staging node to Helsinki yesterday", salience=1.0)
     for i in range(40):
         m_sleep.add(f"Random casual weather chatter number {i} on Thursday", salience=0.6)
-    m_sleep.sleep(hours=8.0, prune_threshold=0.25)
+    s1 = m_sleep.sleep(hours=8.0, prune_threshold=0.25)
+    # Обычная фраза без слова «запомни» переживает 1-й сон в эпизодическом буфере, а при recall укрепляется!
+    rec_buf = m_sleep.recall("staging node Helsinki", top_k=2)
+    assert rec_buf and "Helsinki" in rec_buf[0]["text"] and rec_buf[0]["hits"] >= 2
     s2 = m_sleep.sleep(hours=8.0, prune_threshold=0.25)
     rec = m_sleep.recall("what is the secret password for the coastal tower?", top_k=3)
+    rec_buf2 = m_sleep.recall("staging node Helsinki", top_k=2)
+    fam = m_sleep.familiarity("lighthouse launch code northern amethyst 742")
     assert rec and "742" in rec[0]["text"] and s2["kept"] < 10
-    print(f"3) Sleep + paraphrase recall (2x8h) PASS: kept={s2['kept']}/41, top1='{rec[0]['text']}' (score={rec[0]['score']})")
+    assert rec_buf2 and "Helsinki" in rec_buf2[0]["text"] and fam["total"] > 0.1
+    print(
+        f"3) Sleep + buffer + reconsolidation (2x8h) PASS: kept={s2['kept']}/42, "
+        f"top1='{rec[0]['text']}' (score={rec[0]['score']}), fam_levels={fam['by_level']}"
+    )
 
     # 4) Dynamic resize + save/load roundtrip (small -> medium without data loss)
     m_grow = HolographicMemory(embedder=emb, size="small", seed=15)

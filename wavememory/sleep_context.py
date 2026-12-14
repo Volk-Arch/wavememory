@@ -16,6 +16,42 @@ _IMPORTANT_MARKERS = re.compile(
     re.IGNORECASE,
 )
 
+# Конкретные факты (IP/версии, числа/порты, пути/URL, коды вроде ABC-123, snake_case идентификаторы)
+_CONCRETE_FACT_RE = re.compile(
+    r"(\b\d{1,3}(?:\.\d{1,3}){3}\b"          # IPv4
+    r"|https?://\S+"                          # URL
+    r"|\b[A-Za-zА-Яа-я]{2,}[-_]\d+\b"         # коды типа Aurora-9, ticket_42
+    r"|\b[a-z]+_[a-z0-9_]+\b"                 # snake_case идентификаторы
+    r"|(?:[A-Za-z]:\\|/)[\w./\\-]{3,}"        # пути к файлам
+    r"|\b\d{2,}\b)"                           # числа / порты / даты
+)
+
+_CHATTER_RE = re.compile(
+    r"^\s*(ок|окей|ok|okay|да|нет|yes|no|понял|понятно|ясно|спасибо|благодарю|супер|отлично|хорошо|круто|ага|угу|"
+    r"thanks|thank you|got it|sure|cool|great|nice|lol|хаха)[.!?)\s]*$",
+    re.IGNORECASE,
+)
+
+
+def estimate_salience(text: str) -> float:
+    """Автоматическая оценка информационной важности реплики (без обязательного слова «запомни»):
+      - `0.45` — короткая болтовня / подтверждение («ок», «спасибо», «got it») -> вычистится на 1-м сне;
+      - `1.60` — явный маркер важности («запомни», «пароль», «правило», «дедлайн»);
+      - `1.35` — конкретика без маркера (IP, порт, число, URL, путь, код, snake_case) -> защищена от 1-го сна;
+      - `1.00` — обычная содержательная фраза -> живёт в эпизодическом буфере 2–3 сна.
+    """
+    s = (text or "").strip()
+    if not s or _CHATTER_RE.match(s):
+        return 0.45
+    if _IMPORTANT_MARKERS.search(s):
+        return 1.6
+    if _CONCRETE_FACT_RE.search(s):
+        return 1.35
+    # Очень короткие реплики (1-2 слова) без конкретики — низкая информационная плотность
+    if len(s.split()) <= 2 and len(s) < 18:
+        return 0.55
+    return 1.0
+
 # Маркеры реляционного запроса («X, но для Y», «как X, только Y», «X вместо Y») — кандидаты на композицию.
 # Намеренно не срабатывает на одиночные «для», «но», «только» в обычных вопросах.
 _RELATIONAL_HINT = re.compile(
@@ -276,7 +312,7 @@ class SleepContextManager:
         if not content:
             return {"evicted": 0, "slept": False}
         self.window.append({"role": str(role), "content": content})
-        sal = (1.6 if _IMPORTANT_MARKERS.search(content) else 1.0) if salience is None else float(salience)
+        sal = estimate_salience(content) if salience is None else float(salience)
         if sal > 1.2:
             self._store_episode(role, content, salience=sal)
 
@@ -285,7 +321,7 @@ class SleepContextManager:
             old = self.window.pop(0)
             old_text = old.get("content", "").strip()
             if old_text:
-                old_sal = 1.6 if _IMPORTANT_MARKERS.search(old_text) else 1.0
+                old_sal = estimate_salience(old_text)
                 self._store_episode(old["role"], old_text, salience=old_sal)
                 evicted += 1
                 self.evicted_count += 1
@@ -320,7 +356,7 @@ class SleepContextManager:
         if fp in self._seen_fingerprints:
             return False
         self._seen_fingerprints.add(fp)
-        sal = (1.6 if _IMPORTANT_MARKERS.search(text) else 1.0) if salience is None else float(salience)
+        sal = estimate_salience(text) if salience is None else float(salience)
         self._store_episode(role, text, salience=sal, namespace=ns)
         self.evicted_count += 1
         return True
@@ -353,8 +389,10 @@ class SleepContextManager:
 
         for m in conv:
             txt = _msg_text(m)
-            if txt and _IMPORTANT_MARKERS.search(txt):
-                self._archive_message(str(m.get("role", "user")), txt, salience=1.6, namespace=ns_store)
+            if txt:
+                auto_sal = estimate_salience(txt)
+                if auto_sal >= 1.3:
+                    self._archive_message(str(m.get("role", "user")), txt, salience=auto_sal, namespace=ns_store)
 
         sys_toks = sum(estimate_tokens(_msg_text(m)) + 4 for m in sys_msgs)
         budget = max(128, self.max_window_tokens - min(sys_toks, self.max_window_tokens // 3))

@@ -810,6 +810,8 @@ class HolographicMemory:
         expand_neighbors: int = 0,
         positive: list[str] | None = None,
         negative: list[str] | None = None,
+        reconsolidate: bool = True,
+        reconsolidate_min_score: float = 0.42,
     ) -> list[dict[str, Any]]:
         """Волновое ассоциативное + направленное припоминание (с опциональной изоляцией по `namespace` / чату).
 
@@ -886,11 +888,17 @@ class HolographicMemory:
         order = np.argsort(-score)[: int(top_k)]
         exp_n = max(0, int(expand_neighbors))
         out = []
+        is_composed = bool(positive or negative)
         for idx in order.tolist():
             s_val = float(score[idx])
             if s_val < float(min_score):
                 continue
             it = self._items[idx]
+            # Биологическая реконсолидация: уверенное припоминание укрепляет след (hits += 1 + подпитка M_assoc)
+            if reconsolidate and not is_composed and s_val >= float(reconsolidate_min_score):
+                it.hits += 1
+                self._strengths[idx] = min(5.0, float(self._strengths[idx]) + 0.35)
+                self._bond_write(self.M_assoc, self._assoc_tot, self._waves[idx], self._waves[idx], weight=0.25)
             row = {
                 "id": it.item_id, "text": it.text, "role": it.role,
                 "score": round(s_val, 4), "hits": it.hits,
@@ -905,8 +913,36 @@ class HolographicMemory:
             out.append(row)
         return out
 
+    def familiarity(self, text: str) -> dict[str, Any]:
+        """Прямое O(1)-чтение силы следа из всех 5 уровней голограммы `M_assoc` (работает даже без каталога `_items`).
+
+        Возвращает суммарный резонанс (`total`) и вклад каждого из 5 сосудов Benna–Fusi (`by_level`),
+        чтобы можно было увидеть, на какой глубине консолидации (0=быстрый … 4=глубокий) живёт след.
+        """
+        emb = self._embed_one(text, is_query=True)
+        z = self.encode(text, role_weight=0.25, is_query=True, emb=emb)
+        by_level: list[float] = []
+        for lv in range(LADDER):
+            y = self._bond_read(self.M_assoc[lv], z)
+            val = float(np.real(np.vdot(z, y))) / float(self.n)
+            by_level.append(round(val, 4))
+        y_tot = self._bond_read(self._assoc_tot, z)
+        tot = float(np.real(np.vdot(z, y_tot))) / float(self.n)
+        return {
+            "total": round(tot, 4),
+            "by_level": by_level,
+            "weighted_by_level": [round(float(self._C[i]) * by_level[i], 4) for i in range(LADDER)],
+        }
+
     def sleep(self, hours: float = 8.0, prune_threshold: float = 0.25) -> dict[str, Any]:
-        """Ночная консолидация по 5-ступенчатой лестнице Benna–Fusi: шум стекает, важное/повторённое закрепляется."""
+        """Ночная консолидация по 5-ступенчатой лестнице Benna–Fusi: шум стекает, важное/повторённое закрепляется.
+
+        Для каталога `_items` действует 3-уровневая политика выживания:
+          - явная болтовня (`salience <= 0.65`, `hits == 1`): затухает по быстрому сосуду `keep_fast` (~0.10) и уходит за 1 сон;
+          - обычная содержательная запись (`salience >= 0.85`, `hits == 1`): проходит через промежуточный эпизодический
+            буфер (`retention ~ 0.58`), переживая 2–3 сна; если за это время её вспомнили (`recall`) или повторили — закрепляется;
+          - важное (`salience >= 1.3`) или повторённое/востребованное (`hits >= 2`): защищено от прореживания.
+        """
         dt = max(1.0, float(hours) * 3600.0)
         C = 2.0 ** np.arange(LADDER, dtype=np.float64)
         g = (4.0 ** -np.arange(LADDER, dtype=np.float64)) / TAU_PTP_S
@@ -921,14 +957,22 @@ class HolographicMemory:
         self._dir_tot = np.tensordot(self._C, self.M_dir, axes=([0], [0])).astype(np.complex64)
         self._assoc_tot = np.tensordot(self._C, self.M_assoc, axes=([0], [0])).astype(np.complex64)
 
-        # Устойчивость на 5-ступенчатой лестнице: `keep_fast` — доля воды, уцелевшая в верхних быстрых сосудах
-        # после сна (однократный шум за 8 ч почти весь вытекает, а повторённые/важные эпизоды переходят в глубокие сосуды!)
         keep_fast = float(np.clip(phi[0, 0] + phi[1, 0], 0.05, 0.55))
+        # Эпизодический буфер (аналог гиппокампа): для обычных содержательных фраз (`sal >= 0.85`)
+        # спад мягкий (~0.58 за 8ч), чтобы однократный факт без слова «запомни» пережил 2–3 сна.
+        buffer_base = float(np.clip(0.58 * (8.0 / max(1.0, float(hours))) ** 0.25, 0.35, 0.72))
         kept_items, kept_waves, kept_roles, kept_embs, kept_str = [], [], [], [], []
         pruned = 0
         for it, zw, zr, emb, st in zip(self._items, self._waves, self._role_waves, self._embs, self._strengths):
-            # Устойчивость растёт с повторами (hits) и важностью (salience) — аналог консолидации Benna–Fusi
-            retention = min(0.95, keep_fast + 0.35 * np.log1p(it.hits - 1) + 0.45 * max(0.0, it.salience - 1.0))
+            if it.salience <= 0.65 and it.hits <= 1:
+                base_ret = keep_fast
+            elif it.salience >= 0.85:
+                base_ret = max(keep_fast, buffer_base)
+            else:
+                # Плавный переход в полосе salience ∈ (0.65, 0.85)
+                t_blend = (it.salience - 0.65) / 0.20
+                base_ret = keep_fast + t_blend * max(0.0, buffer_base - keep_fast)
+            retention = min(0.95, base_ret + 0.25 * np.log1p(it.hits - 1) + 0.35 * max(0.0, it.salience - 1.0))
             new_st = float(st) * retention
             if new_st < float(prune_threshold) and it.hits <= 1 and it.salience < 1.3:
                 pruned += 1
