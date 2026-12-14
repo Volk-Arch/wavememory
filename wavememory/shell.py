@@ -141,7 +141,10 @@ def handle_line(mem: HolographicMemory, line: str, save_path: Path | None = None
         if not q:
             return True, []
         fam = mem.familiarity(q)
-        out.append(f"  total={fam['total']:.4f}")
+        out.append(
+            f"  total={fam['total']:.4f} | bg={fam['background']:.4f} | "
+            f"z={fam['z_score']:+.2f} | deja_vu={fam['deja_vu']}"
+        )
         out.append(f"  сырые уровни [0..4]:       {fam['by_level']}")
         out.append(f"  взвешенные C_i*L_i [0..4]: {fam['weighted_by_level']}")
         return True, out
@@ -175,8 +178,11 @@ def handle_line(mem: HolographicMemory, line: str, save_path: Path | None = None
 
     sal = estimate_salience(line)
     iid = mem.add(line, salience=sal)
+    last_it = next((it for it in reversed(mem._items) if it.item_id == iid), None)
+    dv = bool(last_it and (last_it.meta or {}).get("deja_vu"))
     tag = "важное" if sal >= 1.5 else ("факт" if sal >= 1.3 else ("болтовня" if sal <= 0.65 else "буфер"))
-    return True, [f"  + записано #{iid} ({tag}, salience={sal:.2f}) | items={len(mem._items)}, pressure={mem._pressure:.1f}"]
+    dv_s = f" · ДЕЖАВЮ z={last_it.meta['deja_vu_z']:+.1f} -> hits=2!" if dv and last_it else ""
+    return True, [f"  + записано #{iid} ({tag}, salience={sal:.2f}{dv_s}) | items={len(mem._items)}, pressure={mem._pressure:.1f}"]
 
 
 def run_shell(mem: HolographicMemory, save_path: Path | None = None, emb_desc: str = "") -> int:

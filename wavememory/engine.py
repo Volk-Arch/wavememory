@@ -276,7 +276,11 @@ class HolographicMemory:
     def _init_projections(self) -> None:
         rng = np.random.default_rng((self.seed * 2654435761 ^ 0x51A7F3) & 0xFFFFFFFF)
         self._role_phi = np.exp(1j * TWO_PI * rng.random(self.n)).astype(np.complex64)
+        self._rff_b = (TWO_PI * rng.random(self.n)).astype(np.float32)
+        self._rff_dc = (np.exp(-0.5 * self.rff_sigma * self.rff_sigma) * np.exp(1j * self._rff_b)).astype(np.complex64)
         self._rff_R: np.ndarray | None = None
+        self._null_probes: list[np.ndarray] = []
+        self._bg_cache: tuple[float, float] | None = None
         edim = getattr(self.embedder, "dim", None)
         if edim is not None and int(edim) > 0:
             self._build_rff(int(edim))
@@ -286,6 +290,18 @@ class HolographicMemory:
     def _build_rff(self, dim: int) -> None:
         r_rng = np.random.default_rng((self.seed * 1140071481 ^ 0x9E3779B9) & 0xFFFFFFFF)
         self._rff_R = (r_rng.standard_normal((int(dim), self.n)) * self.rff_sigma).astype(np.float32)
+        # 12 согласованных нуль-зондов (случайные единичные эмбеддинги + случайные лексические фазы)
+        # для самокалибровки фона голограммы в `familiarity()` / дежавю-детекторе.
+        prng = np.random.default_rng((self.seed * 2246822519 ^ 0x3C6EF372) & 0xFFFFFFFF)
+        self._null_probes = []
+        for _ in range(12):
+            er = prng.standard_normal(int(dim)).astype(np.float32)
+            er /= max(float(np.linalg.norm(er)), 1e-9)
+            zs = self._semantic_wave(er, sharp=False, zero_mean=True)
+            zl = np.exp(1j * TWO_PI * prng.random(self.n)).astype(np.complex64)
+            comb = 0.65 * zs + 0.35 * zl
+            self._null_probes.append((comb / np.maximum(np.abs(comb), 1e-12)).astype(np.complex64))
+        self._bg_cache = None
 
     def _token_wave(self, token: str) -> np.ndarray:
         s = _stem(token.lower())
@@ -309,20 +325,31 @@ class HolographicMemory:
     def _embed_one(self, text: str, *, is_query: bool = False) -> np.ndarray:
         return self.embedder.embed([text], is_query=is_query)[0]
 
-    def _semantic_wave(self, emb: np.ndarray, *, sharp: bool = False) -> np.ndarray:
+    def _semantic_wave(self, emb: np.ndarray, *, sharp: bool = False, zero_mean: bool = False) -> np.ndarray:
         """Переводит единичный семантический вектор эмбеддера в фазовую волну кристалла.
-        - `sharp=False` (ассоциативный поиск): мягкий RFF `exp(i * sigma * R @ e)` сохраняет перефразировки.
-        - `sharp=True` (направленные связи `M_dir`): Dentate Gyrus 2-го порядка `z * roll(z, phi)`
-          убирает общий фон шаблонных пар и делает ключи квази-ортогональными.
+        - `sharp=False, zero_mean=False` (поиск): мягкий RFF `exp(i * (sigma * R @ e + b))` сохраняет перефразировки.
+        - `zero_mean=True` (запись/дежавю в `M_assoc`): вычитается точное среднее `dc = exp(-sigma^2/2) * exp(i*b)`,
+          благодаря чему в 5 сосудах `M_assoc` не копится DC-фон и глубокие слои `[1..4]` чисто ловят дежавю.
+        - `sharp=True` (направленные связи `M_dir`): Dentate Gyrus 2-го порядка `z * roll(z, phi)`.
         """
         e = emb.astype(np.float32)
         if self._rff_R is None or self._rff_R.shape[0] != int(e.shape[-1]):
             self._build_rff(int(e.shape[-1]))
-        z = np.exp(1j * (e @ self._rff_R)).astype(np.complex64)
+        z = np.exp(1j * (e @ self._rff_R + self._rff_b)).astype(np.complex64)
         if sharp:
             shift = int(round(self.n / 1.618033988749895))
-            z = (z * np.roll(z, shift)).astype(np.complex64)
+            return (z * np.roll(z, shift)).astype(np.complex64)
+        if zero_mean:
+            zc = z - self._rff_dc
+            return (zc * (np.sqrt(float(self.n)) / max(float(np.linalg.norm(zc)), 1e-9))).astype(np.complex64)
         return z
+
+    def _assoc_wave(self, text: str, emb: np.ndarray) -> np.ndarray:
+        """Центрированная волна для записи и дежавю-чтения в 5-уровневой голограмме `M_assoc`."""
+        zs = self._semantic_wave(emb, sharp=False, zero_mean=True)
+        zl = self._lexical_wave(text, role_weight=0.25)
+        comb = 0.65 * zs + 0.35 * zl
+        return (comb / np.maximum(np.abs(comb), 1e-12)).astype(np.complex64)
 
     def _lexical_wave(self, text: str, role_weight: float = 0.55) -> np.ndarray:
         """Лексико-ролевая волна (точные коды, числа, идентификаторы и позиционный binding `Φ^pos`)."""
@@ -406,6 +433,20 @@ class HolographicMemory:
         delta = (np.conj(u[self.lat.nbr]) * (dst * float(weight))[:, None]).astype(np.complex64)
         stack[0] += delta
         tot += delta
+        if stack is self.M_assoc:
+            self._bg_cache = None
+
+    def _assoc_background(self) -> tuple[float, float]:
+        """Оценка фонового отклика `M_assoc` (самодиагональ решётки + шум) по 12 согласованным нуль-зондам."""
+        if self._bg_cache is not None:
+            return self._bg_cache
+        if not self._null_probes:
+            return 0.0, 0.05
+        vals = [float(np.real(np.vdot(zp, self._bond_read(self._assoc_tot, zp)))) / float(self.n) for zp in self._null_probes]
+        mu = float(np.mean(vals))
+        sd = max(float(np.std(vals)), 0.03)
+        self._bg_cache = (mu, sd)
+        return self._bg_cache
 
     def _bond_read(self, tot: np.ndarray, cue: np.ndarray) -> np.ndarray:
         u = self.lat.hop(cue)
@@ -590,6 +631,7 @@ class HolographicMemory:
         emb = self._embed_one(text, is_query=False)
         z = self.encode(text, is_query=False, emb=emb)
         z_role_self = self._lexical_wave(text, role_weight=0.75)
+        z_assoc = self._assoc_wave(text, emb)
         if self._waves:
             W = np.stack(self._waves, axis=0)
             sims = np.real(W.conj() @ z) / self.n
@@ -606,7 +648,7 @@ class HolographicMemory:
                     self._items[idx].hits += 1
                     self._items[idx].salience = max(self._items[idx].salience, float(salience))
                     self._strengths[idx] += float(salience)
-                    self._bond_write(self.M_assoc, self._assoc_tot, z, z, weight=float(salience))
+                    self._bond_write(self.M_assoc, self._assoc_tot, z_assoc, z_assoc, weight=float(salience))
                     self._pressure += float(salience)
                     return self._items[idx].item_id
             # Связываем с последним эпизодом ТОГО ЖЕ namespace (если включено link_prev)
@@ -615,16 +657,37 @@ class HolographicMemory:
                     if (self._items[prev_i].meta or {}).get("ns", "default") == ns:
                         self._bond_write(self.M_dir, self._dir_tot, self._waves[prev_i], z, weight=0.6 * float(salience))
                         break
-        self._bond_write(self.M_assoc, self._assoc_tot, z, z, weight=float(salience))
+        # Дежавю / экономия при переучивании (savings in relearning):
+        # если фраза когда-то уже была в памяти и пережила сны (вычистилась из `_items`),
+        # её волновая тень всё ещё живёт в глубоких слоях `M_assoc[1..4]`.
+        # Если z-score над фоном нуль-зондов >= 3.5 — сразу присваиваем `hits = 2` (как повторно встреченной!).
+        deja_vu = False
+        deja_z = 0.0
+        if self._sleep_cycles > 0 and self._null_probes:
+            mu_bg, sd_bg = self._assoc_background()
+            val_dv = float(np.real(np.vdot(z_assoc, self._bond_read(self._assoc_tot, z_assoc)))) / float(self.n)
+            deja_z = (val_dv - mu_bg) / sd_bg
+            if deja_z >= 3.5:
+                deja_vu = True
+
+        self._bond_write(self.M_assoc, self._assoc_tot, z_assoc, z_assoc, weight=float(salience))
         item_meta = dict(meta) if meta else {}
         item_meta["ns"] = ns
-        item = MemoryItem(item_id=self._next_id, text=text, role=role, salience=float(salience), meta=item_meta)
+        if deja_vu:
+            item_meta["deja_vu"] = True
+            item_meta["deja_vu_z"] = round(float(deja_z), 2)
+        init_hits = 2 if deja_vu else 1
+        init_strength = float(salience) * (1.35 if deja_vu else 1.0)
+        item = MemoryItem(
+            item_id=self._next_id, text=text, role=role,
+            salience=float(salience), hits=init_hits, meta=item_meta,
+        )
         self._next_id += 1
         self._items.append(item)
         self._waves.append(z)
         self._role_waves.append(z_role_self)
         self._embs.append(emb)
-        self._strengths.append(float(salience))
+        self._strengths.append(init_strength)
         self._pressure += float(salience)
         if self.auto_grow and len(self._items) >= int(0.85 * self.max_items):
             nxt = self._next_profile()
@@ -791,7 +854,7 @@ class HolographicMemory:
                 prev_ns = prev_by_ns.get(ns)
                 if prev_ns is not None:
                     self._bond_write(self.M_dir, self._dir_tot, prev_ns[1], z, weight=0.6 * w)
-            self._bond_write(self.M_assoc, self._assoc_tot, z, z, weight=w)
+            self._bond_write(self.M_assoc, self._assoc_tot, self._assoc_wave(it.text, emb), self._assoc_wave(it.text, emb), weight=w)
             self._waves.append(z)
             self._role_waves.append(zr)
             self._embs.append(emb)
@@ -811,7 +874,7 @@ class HolographicMemory:
         positive: list[str] | None = None,
         negative: list[str] | None = None,
         reconsolidate: bool = True,
-        reconsolidate_min_score: float = 0.42,
+        reconsolidate_min_score: float = 0.35,
     ) -> list[dict[str, Any]]:
         """Волновое ассоциативное + направленное припоминание (с опциональной изоляцией по `namespace` / чату).
 
@@ -898,7 +961,8 @@ class HolographicMemory:
             if reconsolidate and not is_composed and s_val >= float(reconsolidate_min_score):
                 it.hits += 1
                 self._strengths[idx] = min(5.0, float(self._strengths[idx]) + 0.35)
-                self._bond_write(self.M_assoc, self._assoc_tot, self._waves[idx], self._waves[idx], weight=0.25)
+                za_r = self._assoc_wave(it.text, self._embs[idx])
+                self._bond_write(self.M_assoc, self._assoc_tot, za_r, za_r, weight=0.25)
             row = {
                 "id": it.item_id, "text": it.text, "role": it.role,
                 "score": round(s_val, 4), "hits": it.hits,
@@ -916,11 +980,11 @@ class HolographicMemory:
     def familiarity(self, text: str) -> dict[str, Any]:
         """Прямое O(1)-чтение силы следа из всех 5 уровней голограммы `M_assoc` (работает даже без каталога `_items`).
 
-        Возвращает суммарный резонанс (`total`) и вклад каждого из 5 сосудов Benna–Fusi (`by_level`),
-        чтобы можно было увидеть, на какой глубине консолидации (0=быстрый … 4=глубокий) живёт след.
+        Возвращает суммарный резонанс (`total`), вклад каждого из 5 сосудов Benna–Fusi (`by_level`),
+        а также калиброванный `z_score` над фоном нуль-зондов и флаг `deja_vu` (`z_score >= 3.5`).
         """
         emb = self._embed_one(text, is_query=True)
-        z = self.encode(text, role_weight=0.25, is_query=True, emb=emb)
+        z = self._assoc_wave(text, emb)
         by_level: list[float] = []
         for lv in range(LADDER):
             y = self._bond_read(self.M_assoc[lv], z)
@@ -928,8 +992,13 @@ class HolographicMemory:
             by_level.append(round(val, 4))
         y_tot = self._bond_read(self._assoc_tot, z)
         tot = float(np.real(np.vdot(z, y_tot))) / float(self.n)
+        mu_bg, sd_bg = self._assoc_background()
+        z_sc = (tot - mu_bg) / sd_bg if self._null_probes else 0.0
         return {
             "total": round(tot, 4),
+            "background": round(mu_bg, 4),
+            "z_score": round(float(z_sc), 2),
+            "deja_vu": bool(z_sc >= 3.5 and self._sleep_cycles > 0),
             "by_level": by_level,
             "weighted_by_level": [round(float(self._C[i]) * by_level[i], 4) for i in range(LADDER)],
         }
@@ -956,6 +1025,7 @@ class HolographicMemory:
             stack[:] = re + 1j * im
         self._dir_tot = np.tensordot(self._C, self.M_dir, axes=([0], [0])).astype(np.complex64)
         self._assoc_tot = np.tensordot(self._C, self.M_assoc, axes=([0], [0])).astype(np.complex64)
+        self._bg_cache = None
 
         keep_fast = float(np.clip(phi[0, 0] + phi[1, 0], 0.05, 0.55))
         # Эпизодический буфер (аналог гиппокампа): для обычных содержательных фраз (`sal >= 0.85`)
