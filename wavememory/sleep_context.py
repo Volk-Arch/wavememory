@@ -11,68 +11,39 @@ from typing import Any
 from .embedder import OpenAIEmbedder
 from .engine import HolographicMemory
 
-_IMPORTANT_MARKERS = re.compile(
-    r"\b(запомни|важно|пароль|ключ|проект|зовут|правило|всегда|никогда|дедлайн|адрес|remember|important|always|never|rule|deadline)\b",
-    re.IGNORECASE,
-)
-
-# Конкретные факты (IP/версии, числа/порты, пути/URL, коды вроде ABC-123, snake_case идентификаторы)
+# Структурная конкретика (без языковых словарей): IP/версии, числа/порты, пути/URL, коды вроде ABC-123, snake_case.
 _CONCRETE_FACT_RE = re.compile(
     r"(\b\d{1,3}(?:\.\d{1,3}){3}\b"          # IPv4
     r"|https?://\S+"                          # URL
-    r"|\b[A-Za-zА-Яа-я]{2,}[-_]\d+\b"         # коды типа Aurora-9, ticket_42
+    r"|\b[^\W\d_]{2,}[-_]\d+\b"               # коды типа Aurora-9, ticket_42
     r"|\b[a-z]+_[a-z0-9_]+\b"                 # snake_case идентификаторы
     r"|(?:[A-Za-z]:\\|/)[\w./\\-]{3,}"        # пути к файлам
-    r"|\b\d{2,}\b)"                           # числа / порты / даты
-)
-
-_CHATTER_RE = re.compile(
-    r"^\s*(ок|окей|ok|okay|да|нет|yes|no|понял|понятно|ясно|спасибо|благодарю|супер|отлично|хорошо|круто|ага|угу|"
-    r"thanks|thank you|got it|sure|cool|great|nice|lol|хаха)[.!?)\s]*$",
-    re.IGNORECASE,
+    r"|\b\d{2,}\b)",                          # числа / порты / даты
+    re.UNICODE,
 )
 
 
 def estimate_salience(text: str) -> float:
-    """Автоматическая оценка информационной важности реплики (без обязательного слова «запомни»):
-      - `0.45` — короткая болтовня / подтверждение («ок», «спасибо», «got it») -> вычистится на 1-м сне;
-      - `1.60` — явный маркер важности («запомни», «пароль», «правило», «дедлайн»);
-      - `1.35` — конкретика без маркера (IP, порт, число, URL, путь, код, snake_case) -> защищена от 1-го сна;
-      - `1.00` — обычная содержательная фраза -> живёт в эпизодическом буфере 2–3 сна.
+    """Языконезависимая структурная оценка информационной плотности реплики (0 захардкоженных словарей):
+      - `0.45` — короткое подтверждение / междометие (1–2 слова, < 18 символов, без цифр) → уйдёт на 1-м сне;
+      - `1.35` — конкретный структурированный факт (IP, порт, URL, путь, код, число, snake_case) → защищён от 1-го сна;
+      - `1.00` — обычная содержательная фраза → живёт в эпизодическом буфере 2–3 сна и закрепляется при повторе/recall/дежавю.
     """
     s = (text or "").strip()
-    if not s or _CHATTER_RE.match(s):
+    if not s:
         return 0.45
-    if _IMPORTANT_MARKERS.search(s):
-        return 1.6
     if _CONCRETE_FACT_RE.search(s):
         return 1.35
-    # Очень короткие реплики (1-2 слова) без конкретики — низкая информационная плотность
-    if len(s.split()) <= 2 and len(s) < 18:
-        return 0.55
+    words = s.split()
+    if len(words) <= 2 and len(s) < 18 and not any(ch.isdigit() for ch in s):
+        return 0.45
     return 1.0
-
-# Маркеры реляционного запроса («X, но для Y», «как X, только Y», «X вместо Y») — кандидаты на композицию.
-# Намеренно не срабатывает на одиночные «для», «но», «только» в обычных вопросах.
-_RELATIONAL_HINT = re.compile(
-    r"("
-    r"\bкак\b.{1,45}\b(но|только|а\s+не)\b"
-    r"|,\s*\b(но|только)\b\s+(для\b|про\b|в\b|у\b|на\b|с\b|девоч|мальч|женщ|мужч|герман|япон|итал|испан|франц|staging|prod|payment|auth|postgres|redis)"
-    r"|\b(но|только)\s+для\b"
-    r"|\bвместо\b"
-    r"|\bа\s+не\b"
-    r"|\binstead\s+of\b"
-    r"|\bbut\s+for\b"
-    r"|\brather\s+than\b"
-    r"|\blike\b.{1,40}\b(but|only|for)\b"
-    r"|\bfor\b.{1,30}\binstead\b"
-    r")",
-    re.IGNORECASE,
-)
 
 
 def _looks_relational(text: str) -> bool:
-    return bool(_RELATIONAL_HINT.search(text or ""))
+    """Простая структурная эвристика для прокси (`--compose-relational`), без предметных словарей."""
+    s = (text or "").strip()
+    return 10 <= len(s) <= 240 and ("," in s or " vs " in s.lower() or " — " in s or " / " in s)
 
 
 def estimate_tokens(text: Any) -> int:

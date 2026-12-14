@@ -17,7 +17,7 @@ import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from .embedder import OpenAIEmbedder
+from .embedder import DEFAULT_LOCAL_MODEL, OpenAIEmbedder, get_local_embedder
 from .engine import MEMORY_PROFILES, HolographicMemory
 from .sleep_context import (
     SleepContextManager,
@@ -89,11 +89,8 @@ def _default_memory_path() -> Path:
 
 
 def _is_important_reply(reply: str) -> bool:
-    """Короткие подтверждения («принял», «ok», «запомнено») не засоряют память дублями —
-    в память при ответе ассистента попадают только содержательные ответы (>= 45 симв),
-    а всё остальное попадёт при естественном вытеснении из окна."""
-    s = (reply or "").strip()
-    return len(s) >= 45 and not s.lower().startswith(("запомнено", "принял", "принято", "понял", "noted", "got it"))
+    """Короткие реплики (< 45 симв) не дублируются немедленно — они уйдут при естественном вытеснении."""
+    return len((reply or "").strip()) >= 45
 
 
 def _split_chat_path(path: str) -> tuple[str | None, str]:
@@ -525,8 +522,8 @@ def main() -> int:
     p.add_argument("--api-key", default=os.environ.get("API_KEY", "lm-studio"))
     p.add_argument("--context", default=os.environ.get("CONTEXT", "auto"),
                    help="Model context window in tokens, or 'auto' to detect (and refresh) from LM Studio / Ollama / vLLM")
-    p.add_argument("--size", default=os.environ.get("MEMORY_SIZE", "medium"), choices=list(MEMORY_PROFILES),
-                   help="Memory size profile: small (~2.5MB), medium (~10MB), large (~40MB), xl (~120MB)")
+    p.add_argument("--size", default=os.environ.get("MEMORY_SIZE", "xl"), choices=list(MEMORY_PROFILES),
+                   help="Memory size profile: small (~2.5MB), medium (~10MB), large (~40MB), xl (~120MB, default)")
     p.add_argument("--auto-grow", action="store_true",
                    default=os.environ.get("AUTO_GROW", "1").lower() in ("1", "true", "yes"),
                    help="Auto-upgrade memory profile when ~85%% full (default: enabled)")
@@ -542,8 +539,8 @@ def main() -> int:
                    help="Optional stronger upstream URL when visibility stays below --visibility-gate after memory recall")
     p.add_argument("--fallback-model", default=os.environ.get("FALLBACK_MODEL", ""),
                    help="Optional stronger model ID for escalation when visibility stays below --visibility-gate")
-    p.add_argument("--embed-url", default=os.environ.get("EMBED_URL", ""),
-                   help="Embeddings API base URL (defaults to --upstream /v1/embeddings)")
+    p.add_argument("--embed-url", default=os.environ.get("EMBED_URL", "auto"),
+                   help="Embeddings source: 'auto' (default: upstream /v1/embeddings -> built-in ONNX), 'local', or http://.../v1")
     p.add_argument("--embed-model", default=os.environ.get("EMBED_MODEL", "auto"),
                    help="Embedding model ID or 'auto' to detect loaded embedding model")
     p.add_argument("--embed-api-key", default=os.environ.get("EMBED_API_KEY", ""),
@@ -579,12 +576,26 @@ def main() -> int:
         ctx_limit = max(512, int(args.context))
         ctx_src = "manual"
 
-    emb_url_explicit = bool(args.embed_url)
-    emb_url = args.embed_url or resolved_up or "http://127.0.0.1:1234/v1"
-    emb_key = args.embed_api_key or args.api_key
-    # Ленивый embedder: прокси стартует даже если LM Studio / Ollama откроют позже
-    embedder = OpenAIEmbedder(base_url=emb_url, model=args.embed_model, api_key=emb_key, lazy=True)
-    if resolved_up or emb_url_explicit:
+    emb_url_raw = (args.embed_url or "local").strip()
+    emb_url_explicit = emb_url_raw.startswith(("http://", "https://"))
+    if emb_url_raw.lower() in ("local", "onnx", "fastembed"):
+        m_loc = DEFAULT_LOCAL_MODEL if (not args.embed_model or args.embed_model.lower() == "auto") else args.embed_model
+        embedder = get_local_embedder(model=m_loc, lazy=True)
+    elif emb_url_raw.lower() == "auto":
+        emb_key = args.embed_api_key or args.api_key
+        embedder = None
+        if resolved_up:
+            try:
+                cand = OpenAIEmbedder(base_url=resolved_up, model=args.embed_model, api_key=emb_key, lazy=False)
+                embedder = cand
+            except Exception:
+                embedder = None
+        if embedder is None:
+            m_loc = DEFAULT_LOCAL_MODEL if (not args.embed_model or args.embed_model.lower() == "auto") else args.embed_model
+            embedder = get_local_embedder(model=m_loc, lazy=True)
+    else:
+        emb_key = args.embed_api_key or args.api_key
+        embedder = OpenAIEmbedder(base_url=emb_url_raw, model=args.embed_model, api_key=emb_key, lazy=True)
         try:
             embedder.ensure_ready()
         except Exception as e:

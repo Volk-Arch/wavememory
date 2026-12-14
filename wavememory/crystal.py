@@ -4,7 +4,9 @@
 from __future__ import annotations
 
 import math
+import os
 from dataclasses import dataclass
+from pathlib import Path
 
 import numpy as np
 from scipy.spatial import cKDTree
@@ -15,6 +17,11 @@ _S5 = 5.0 ** 0.5
 _ST, _SI = math.sqrt(TAU), math.sqrt(-_TAU_)
 
 _CACHE: dict[tuple[int, int], "CrystalLattice"] = {}
+
+
+def _lattice_cache_path(n: int, k_bonds: int) -> Path:
+    root = Path(os.environ.get("WAVEMEMORY_CACHE_DIR", "") or (Path.home() / ".wavememory" / "cache"))
+    return root / f"lattice_{n}x{k_bonds}.npz"
 
 
 @dataclass(frozen=True)
@@ -74,17 +81,35 @@ def _build_points(n: int) -> np.ndarray:
 
 
 def build_lattice(n: int = 4096, k_bonds: int = 32) -> CrystalLattice:
-    """Строит и кэширует 10D золотой квазикристалл Z[τ]¹⁰ (`n` узлов, `k_bonds` связей/узел)."""
+    """Строит и кэширует (в RAM + на диске) 10D золотой квазикристалл Z[τ]¹⁰ (`n` узлов, `k_bonds` связей/узел)."""
     n, k_bonds = int(n), min(int(k_bonds), int(n) - 1)
     key = (n, k_bonds)
     hit = _CACHE.get(key)
     if hit is not None:
         return hit
+    cpath = _lattice_cache_path(n, k_bonds)
+    if cpath.exists():
+        try:
+            with np.load(cpath, allow_pickle=False) as z:
+                i_nn = z["nbr"].astype(np.int32)
+                w_hop = z["w_hop"].astype(np.float32)
+                if i_nn.shape == (n, k_bonds) and w_hop.shape == (n, k_bonds):
+                    hit = _CACHE[key] = CrystalLattice(n=n, k=k_bonds, nbr=i_nn, w_hop=w_hop)
+                    return hit
+        except Exception:
+            pass
     pts = _build_points(n)
     dists, idxs = cKDTree(pts).query(pts, k=k_bonds + 1)
     d_nn, i_nn = dists[:, 1:], idxs[:, 1:].astype(np.int32)
     d0 = max(float(np.median(d_nn[:, 0])), 1e-6)
     w_raw = np.exp(-((d_nn / d0) - 1.0)).astype(np.float32)
     w_hop = w_raw / np.maximum(np.linalg.norm(w_raw, axis=1, keepdims=True), 1e-9)
+    try:
+        cpath.parent.mkdir(parents=True, exist_ok=True)
+        tmp = cpath.with_suffix(".tmp.npz")
+        np.savez(tmp, nbr=i_nn, w_hop=w_hop)
+        tmp.replace(cpath)
+    except Exception:
+        pass
     hit = _CACHE[key] = CrystalLattice(n=n, k=k_bonds, nbr=i_nn, w_hop=w_hop)
     return hit

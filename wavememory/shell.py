@@ -9,7 +9,7 @@ import sys
 from pathlib import Path
 
 from .bench import _make_offline_embedder
-from .embedder import OpenAIEmbedder
+from .embedder import DEFAULT_LOCAL_MODEL, OpenAIEmbedder, get_local_embedder
 from .engine import MEMORY_PROFILES, HolographicMemory
 from .sleep_context import DEFAULT_UPSTREAMS, estimate_salience, probe_local_upstream
 
@@ -34,9 +34,13 @@ HELP_TEXT = """
 
 def _resolve_embedder(embed_url: str, embed_model: str, api_key: str, offline: bool):
     if offline:
-        return _make_offline_embedder(), "offline-128d (без сервера)"
-    url = embed_url.strip()
-    if not url or url.lower() == "auto":
+        return _make_offline_embedder(), "offline-128d (mock)"
+    url = (embed_url or "local").strip()
+    if url.lower() in ("local", "onnx", "fastembed"):
+        m_loc = DEFAULT_LOCAL_MODEL if (not embed_model or embed_model.lower() == "auto") else embed_model
+        emb = get_local_embedder(model=m_loc, lazy=False)
+        return emb, f"local ONNX ({emb.model}, {emb.dim}d)"
+    if url.lower() == "auto":
         found_url, label = probe_local_upstream(DEFAULT_UPSTREAMS, api_key=api_key, timeout=0.4)
         if found_url:
             try:
@@ -44,7 +48,9 @@ def _resolve_embedder(embed_url: str, embed_model: str, api_key: str, offline: b
                 return emb, f"{label} ({found_url}, {emb.model})"
             except Exception:
                 pass
-        return _make_offline_embedder(), "offline-128d (локальный сервер не найден)"
+        m_loc = DEFAULT_LOCAL_MODEL if (not embed_model or embed_model.lower() == "auto") else embed_model
+        emb = get_local_embedder(model=m_loc, lazy=False)
+        return emb, f"local ONNX ({emb.model}, {emb.dim}d)"
     emb = OpenAIEmbedder(base_url=url, model=embed_model, api_key=api_key, lazy=False)
     return emb, f"{url} ({emb.model})"
 
@@ -207,9 +213,9 @@ def run_shell(mem: HolographicMemory, save_path: Path | None = None, emb_desc: s
 
 def main() -> int:
     p = argparse.ArgumentParser(description="WaveMemory interactive test shell (no LLM required)")
-    p.add_argument("--size", default="small", choices=list(MEMORY_PROFILES), help="Memory profile (default: small)")
+    p.add_argument("--size", default="xl", choices=list(MEMORY_PROFILES), help="Memory profile (default: xl)")
     p.add_argument("--embed-url", default=os.environ.get("EMBED_URL", "auto"),
-                   help="Embedding server URL or 'auto' (default: auto, falls back to offline mock)")
+                   help="'auto' (default: local server -> built-in ONNX), 'local', or http://.../v1")
     p.add_argument("--embed-model", default=os.environ.get("EMBED_MODEL", "auto"))
     p.add_argument("--embed-api-key", default=os.environ.get("EMBED_API_KEY", "local"))
     p.add_argument("--offline", action="store_true", help="Force offline deterministic mock embedder (no server)")

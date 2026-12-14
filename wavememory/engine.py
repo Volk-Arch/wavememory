@@ -34,45 +34,27 @@ MEMORY_PROFILES: dict[str, tuple[int, int, int]] = {
     "xl":     (16384, 96, 65536),
 }
 
-_TOKEN_RE = re.compile(r"[a-zA-Zа-яА-ЯёЁ0-9_]+")
-_STOP_WORDS = frozenset({
-    "и", "в", "во", "на", "с", "со", "к", "по", "о", "об", "от", "до", "из", "у", "за", "не", "ни", "но", "а", "же",
-    "ли", "бы", "то", "это", "как", "что", "кто", "где", "когда", "чем", "для", "при", "про", "без", "над", "под",
-    "the", "a", "an", "is", "are", "was", "were", "be", "to", "of", "in", "on", "at", "for", "with", "and", "or",
-    "but", "not", "this", "that", "it", "as", "by", "from", "what", "who", "why", "how",
-})
+_TOKEN_RE = re.compile(r"[^\W_]+(?:_[^\W_]+)*", re.UNICODE)
 
 
 def tokenize(text: str) -> list[str]:
-    """Лёгкая двуязычная токенизация без внешних библиотек (сохраняет числа и ID вроде `сигнал_7`,
-    а также индексирует подтокены snake_case идентификаторов вроде `handle_invoice_paid`)."""
+    """Универсальная языконезависимая токенизация без захардкоженных словарей стоп-слов и стеммеров.
+
+    Сохраняет числа, идентификаторы (`Aurora-9`, `5439`) и дополнительно раскладывает `snake_case`
+    на подтокены. Заглушение частых служебных слов происходит автоматически через динамический IDF
+    накопленной памяти (работает на любом языке без ручных списков).
+    """
     out: list[str] = []
     for m in _TOKEN_RE.finditer(text or ""):
         tok = m.group(0).lower().replace("ё", "е")
-        # Числа и длинные токены не должны отбрасываться: точные ID / номера (0..9) всегда сохраняем!
         if len(tok) <= 1 and not tok.isdigit():
-            continue
-        if tok in _STOP_WORDS:
             continue
         out.append(tok)
         if "_" in tok:
             for sub in tok.split("_"):
-                if len(sub) > 1 and sub not in _STOP_WORDS and sub != tok:
+                if len(sub) > 1 and sub != tok:
                     out.append(sub)
     return out
-
-
-def _stem(tok: str) -> str:
-    if any(ch.isdigit() for ch in tok):
-        return tok
-    if len(tok) >= 4:
-        for suf in ("ами", "ями", "ого", "его", "ому", "ему", "ыми", "ими", "ость", "ение", "ать", "ять", "ить",
-                    "ing", "ed", "es", "ly", "tion"):
-            if tok.endswith(suf) and len(tok) - len(suf) >= 3:
-                return tok[: -len(suf)]
-        if tok[-1] in "аяеиоуыьэюs" and len(tok) >= 4:
-            return tok[:-1]
-    return tok
 
 
 def estimate_tokens_fast(text: str) -> int:
@@ -234,7 +216,7 @@ class HolographicMemory:
 
     def __init__(
         self,
-        embedder: Any,
+        embedder: Any = None,
         n_units: int | None = None,
         k_bonds: int | None = None,
         seed: int = 42,
@@ -243,6 +225,7 @@ class HolographicMemory:
         auto_grow: bool = False,
         semantic_weight: float = 0.72,
         rff_sigma: float = 1.0,
+        auto_sleep_threshold: float | None = None,
     ):
         self.embedder: Embedder = coerce_embedder(embedder)
         prof = MEMORY_PROFILES.get(str(size).lower(), MEMORY_PROFILES["medium"])
@@ -251,6 +234,7 @@ class HolographicMemory:
         self.k = int(prof[1] if k_bonds is None else k_bonds)
         self.max_items = int(prof[2] if max_items is None else max_items)
         self.auto_grow = bool(auto_grow)
+        self.auto_sleep_threshold = None if auto_sleep_threshold is None else float(auto_sleep_threshold)
         self.seed = int(seed)
         self.semantic_weight = float(np.clip(semantic_weight, 0.0, 1.0))
         self.rff_sigma = max(0.2, float(rff_sigma))
@@ -269,6 +253,7 @@ class HolographicMemory:
         self._role_waves: list[np.ndarray] = []
         self._embs: list[np.ndarray] = []
         self._strengths: list[float] = []
+        self._tok_df: dict[str, int] = {}
         self._next_id = 1
         self._sleep_cycles = 0
         self._pressure = 0.0
@@ -304,7 +289,7 @@ class HolographicMemory:
         self._bg_cache = None
 
     def _token_wave(self, token: str) -> np.ndarray:
-        s = _stem(token.lower())
+        s = token.lower()
         hit = self._tok_cache.get(s)
         if hit is not None:
             return hit
@@ -313,6 +298,25 @@ class HolographicMemory:
         z = np.exp(1j * TWO_PI * rng.random(self.n)).astype(np.complex64)
         self._tok_cache[s] = z
         return z
+
+    def _token_idf(self, token: str) -> float:
+        """Языконезависимый динамический IDF: частые служебные слова любого языка сами теряют вес."""
+        n_docs = len(self._items)
+        if n_docs < 4:
+            return 1.0
+        df = self._tok_df.get(token, 0)
+        return float(np.log((n_docs + 2.0) / (df + 1.0)) + 0.15)
+
+    def _record_df(self, text: str) -> None:
+        for t in set(tokenize(text)):
+            self._tok_df[t] = self._tok_df.get(t, 0) + 1
+
+    def _rebuild_df(self) -> None:
+        df: dict[str, int] = {}
+        for it in self._items:
+            for t in set(tokenize(it.text)):
+                df[t] = df.get(t, 0) + 1
+        self._tok_df = df
 
     def _role_bind(self, wave: np.ndarray, pos: int) -> np.ndarray:
         p = int(pos) + 1
@@ -362,8 +366,9 @@ class HolographicMemory:
         role = np.zeros(self.n, dtype=np.complex64)
         for pos, tok in enumerate(toks):
             zt = self._token_wave(tok)
-            sem += zt
-            role += self._role_bind(zt, pos)
+            w = self._token_idf(tok)
+            sem += w * zt
+            role += w * self._role_bind(zt, pos)
         sem /= max(float(np.linalg.norm(sem)), 1e-12)
         role /= max(float(np.linalg.norm(role)), 1e-12)
         rw = float(np.clip(role_weight, 0.0, 1.0))
@@ -688,7 +693,10 @@ class HolographicMemory:
         self._role_waves.append(z_role_self)
         self._embs.append(emb)
         self._strengths.append(init_strength)
+        self._record_df(text)
         self._pressure += float(salience)
+        if self.auto_sleep_threshold is not None and self._pressure >= self.auto_sleep_threshold:
+            self.sleep(hours=8.0)
         if self.auto_grow and len(self._items) >= int(0.85 * self.max_items):
             nxt = self._next_profile()
             if nxt is not None:
@@ -860,6 +868,7 @@ class HolographicMemory:
             self._embs.append(emb)
             by_id_new[it.item_id] = (it, z, w)
             prev_by_ns[ns] = (it, z)
+        self._rebuild_df()
         return self.stats()
 
     def recall(
@@ -1063,6 +1072,7 @@ class HolographicMemory:
         self._items, self._waves, self._role_waves, self._embs, self._strengths = (
             kept_items, kept_waves, kept_roles, kept_embs, kept_str
         )
+        self._rebuild_df()
         self._sleep_cycles += 1
         self._pressure = 0.0
         return {
@@ -1122,7 +1132,7 @@ class HolographicMemory:
         return int(target.stat().st_size)
 
     @classmethod
-    def load(cls, path: str | Path, embedder: Any) -> "HolographicMemory":
+    def load(cls, path: str | Path, embedder: Any = None) -> "HolographicMemory":
         """Загружает `.wmem` файл и восстанавливает память и эпизоды с привязкой к `embedder`.
         Поддерживает lazy-эмбеддер (dim=None): восстанавливает сохранённые матрицы и эмбеддинги
         без обращения к серверу до первого реального запроса."""
@@ -1167,6 +1177,7 @@ class HolographicMemory:
                     inst._waves.append(inst.encode(it.text, is_query=False, emb=ev_n))
                     inst._role_waves.append(inst._lexical_wave(it.text, role_weight=0.75))
                     inst._strengths.append(float(row["strength"]))
+                inst._rebuild_df()
             else:
                 # Другой эмбеддер или старый v0.1.x файл: мягко переиндексируем все тексты батчем
                 rows = meta["items"]
@@ -1180,5 +1191,6 @@ class HolographicMemory:
                         inst._items.append(it)
                         inst._embs.append(ev)
                         inst._strengths.append(float(row["strength"]))
+                    inst._rebuild_df()
                     inst.resize()
         return inst

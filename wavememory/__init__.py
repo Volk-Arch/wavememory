@@ -12,14 +12,26 @@
 """
 from __future__ import annotations
 
-from .embedder import CallableEmbedder, OpenAIEmbedder, coerce_embedder, detect_embedding_model
+from .embedder import (
+    DEFAULT_LOCAL_MODEL,
+    CallableEmbedder,
+    LocalEmbedder,
+    OpenAIEmbedder,
+    coerce_embedder,
+    detect_embedding_model,
+    get_local_embedder,
+)
 from .engine import MEMORY_PROFILES, HolographicMemory, chunk_text
+from .mcp_server import WaveMemoryService, create_mcp_server
 from .sleep_context import EndlessChat, SleepContextManager, estimate_salience
 from .visibility import fast_decode_step, logit_visibility, response_visibility
 
 __all__ = [
     "HolographicMemory",
     "MEMORY_PROFILES",
+    "DEFAULT_LOCAL_MODEL",
+    "LocalEmbedder",
+    "get_local_embedder",
     "OpenAIEmbedder",
     "CallableEmbedder",
     "coerce_embedder",
@@ -31,5 +43,7 @@ __all__ = [
     "logit_visibility",
     "response_visibility",
     "fast_decode_step",
+    "WaveMemoryService",
+    "create_mcp_server",
 ]
-__version__ = "0.2.6"
+__version__ = "0.3.0"

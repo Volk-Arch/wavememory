@@ -2,9 +2,39 @@
 
 [English](https://github.com/Volk-Arch/wavememory/blob/main/README.md) | [Русский](https://github.com/Volk-Arch/wavememory/blob/main/README.ru.md)
 
-**Semantic + holographic associative memory for edge RAG & local LLMs: directional (`A → B ≠ B → A`), paraphrase-aware (EN/RU/cross-lingual), `O(1)` memory footprint, 10 MB RAM, NumPy + SciPy only.**
+**Self-consolidating holographic memory for AI agents & local LLMs — MCP server (`remember` + `recall`), Agent Skill, and OpenAI proxy with built-in multilingual ONNX embeddings, directional chains (`A → B ≠ B → A`), deja vu, and automatic sleep.**
 
-Drop-in OpenAI-compatible proxy for **LM Studio / Ollama / vLLM** that turns any fixed context window into persistent semantic long-term memory via automatic **Sleep-on-Overflow** consolidation — uses your existing `/v1/embeddings` endpoint (e.g. `nomic-embed-text`, zero extra Python deps) to handle paraphrases, synonyms, and cross-lingual queries while keeping exact directional & role-bound recall.
+Works out of the box with **Claude Desktop, Claude Code, Cursor, Windsurf, Cline**, and **LM Studio / Ollama / vLLM** — zero Docker, zero vector DB, zero API keys required.
+
+---
+
+## MCP Server + Agent Skill (Recommended, 1-minute setup)
+
+Install once:
+
+```bash
+pip install wavememory
+```
+
+Add to **Claude Desktop / Claude Code / Cursor / Cline** MCP config:
+
+```json
+{
+  "mcpServers": {
+    "wavememory": {
+      "command": "wavememory-mcp"
+    }
+  }
+}
+```
+
+That's it. By default `wavememory-mcp` uses:
+- **2 clean emergent tools** — `remember(text, cause=..., importance=..., namespace=...)` and `recall(query, between=..., exclude=..., top_k=...)` — plus passive resource `wavememory://status`.
+- **Built-in multilingual ONNX embeddings** (`fastembed`, 50+ languages on CPU, zero PyTorch / API keys) — or automatically uses your running LM Studio / Ollama embedding server if one is already up.
+- **`xl` profile by default** (~120 MB RAM, ~65 000 entries, disk-cached 10D lattice) + automatic project namespace detection (`--namespace auto` from git root / folder name) while always seeing `global` facts.
+- **Everything else is automatic:** long-document chunking into directed chains, 2-hop wave transitivity (`A → B → C`), two-cloud bridge intersection (`between=["A", "B"]`), anchor subtraction (`exclude=["X"]`), reconsolidation on recall, deja vu recognition on relearning, Benna–Fusi sleep consolidation, and atomic `.wmem` persistence to `~/.wavememory/mcp.wmem`.
+
+Want your agent to use `remember` / `recall` proactively without reminding it? Copy [`skills/wavememory/SKILL.md`](https://github.com/Volk-Arch/wavememory/blob/main/skills/wavememory/SKILL.md) into `.claude/skills/wavememory/SKILL.md`, `.cursor/rules/`, or `.clinerules/`.
 
 ---
 
@@ -40,7 +70,7 @@ wavememory-shell --offline
 # or with your local LM Studio / Ollama embedder: wavememory-shell
 ```
 
-Requirements: Python `>= 3.10`, `numpy >= 1.24`, `scipy >= 1.10`, plus an embedding model loaded in LM Studio / Ollama / OpenAI (e.g. `nomic-embed-text`) or any custom `embedder(texts) -> np.ndarray` callable. No PyTorch, no vector DB.
+Requirements: Python `>= 3.10` (`numpy`, `scipy`, `fastembed`, `mcp` — all installed automatically by `pip install wavememory`). No PyTorch, no Docker, no vector DB. You can also point `--embed-url` to LM Studio / Ollama / OpenAI or pass any custom `embedder(texts) -> np.ndarray` callable.
 
 ---
 

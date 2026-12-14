@@ -17,8 +17,9 @@ from typing import Sequence
 
 import numpy as np
 
-from .embedder import CallableEmbedder, OpenAIEmbedder
+from .embedder import CallableEmbedder, LocalEmbedder, OpenAIEmbedder
 from .engine import HolographicMemory, tokenize
+from .mcp_server import WaveMemoryService, create_mcp_server
 from .proxy import make_handler
 from .sleep_context import SleepContextManager
 from .visibility import fast_decode_step, logit_visibility
@@ -50,15 +51,16 @@ def _make_offline_embedder(dim: int = 128) -> CallableEmbedder:
 def main() -> int:
     p = argparse.ArgumentParser(description="WaveMemory verification & benchmark suite")
     p.add_argument("--embed-url", default=os.environ.get("EMBED_URL", ""),
-                   help="Optional live /v1/embeddings URL (e.g. http://127.0.0.1:1234/v1); uses offline mock if omitted")
+                   help="'local' (built-in ONNX), http://.../v1, or empty for fast offline mock")
     p.add_argument("--embed-model", default=os.environ.get("EMBED_MODEL", "auto"))
     args, _ = p.parse_known_args()
 
-    emb = (
-        OpenAIEmbedder(base_url=args.embed_url, model=args.embed_model)
-        if args.embed_url
-        else _make_offline_embedder()
-    )
+    if args.embed_url.strip().lower() == "local":
+        emb = LocalEmbedder()
+    elif args.embed_url:
+        emb = OpenAIEmbedder(base_url=args.embed_url, model=args.embed_model)
+    else:
+        emb = _make_offline_embedder()
 
     t0 = time.perf_counter()
     mem = HolographicMemory(embedder=emb, size="medium", seed=42)
@@ -202,6 +204,7 @@ def main() -> int:
 
     _check_proxy(emb)
     _check_visibility_gate(emb)
+    _check_mcp_service(emb)
     print("\nALL WAVEMEMORY CHECKS PASSED!")
     return 0
 
@@ -360,6 +363,33 @@ def _check_visibility_gate(emb) -> None:
         f"8) Visibility gate + fast_decode_step PASS: "
         f"known=skipped_RAG, private=triggered (V: {vg['v_min_before']:.3f} -> {vg['v_min_after']:.3f})"
     )
+
+
+def _check_mcp_service(emb) -> None:
+    with tempfile.TemporaryDirectory() as td:
+        sp = Path(td) / "mcp.wmem"
+        mem = HolographicMemory(embedder=emb, size="small", auto_grow=True)
+        svc = WaveMemoryService(memory=mem, save_path=sp, default_namespace="demo_repo", sleep_pressure_threshold=10.0)
+        r1 = svc.remember("auth service fails with token timeout", cause="DNS outage on eu-north")
+        r2 = svc.remember("users see 502 on checkout", cause="auth service fails with token timeout")
+        r3 = svc.remember("payment service timeout fix: set read_timeout=30s and retry=3")
+        r4 = svc.remember("auth service timeout fix: increase jwks cache ttl to 300s")
+        assert r1["stored"] and r2["stored"] and r3["stored"] and r4["stored"]
+        assert r1["linked_cause"] and r1["namespace"] == "demo_repo"
+
+        br = svc.recall(between=["DNS outage on eu-north", "users see 502 on checkout"], top_k=3)
+        assert br["mode"] == "bridge" and br["memories"]
+        assert any("auth service fails" in m["text"] for m in br["memories"])
+
+        cm = svc.recall(query="timeout fix for payment service", exclude=["auth"], top_k=3)
+        assert cm["mode"] == "composed" and cm["memories"]
+        assert "payment service timeout fix" in cm["memories"][0]["text"]
+
+        srv = create_mcp_server(svc)
+        assert srv is not None
+        svc.flush()
+        assert sp.exists() and sp.stat().st_size > 100
+    print("9) MCP service (2 tools: remember + recall, bridge, exclude, .wmem): PASS")
 
 
 if __name__ == "__main__":

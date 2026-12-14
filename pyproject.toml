@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "wavememory"
-version = "0.2.6"
-description = "Semantic + O(1) directional holographic memory & Sleep-on-Overflow OpenAI proxy for local LLMs (LM Studio / Ollama) — 10 MB RAM, NumPy only"
+version = "0.3.0"
+description = "Self-consolidating holographic memory MCP server, Agent Skill & OpenAI proxy — built-in multilingual ONNX embeddings, directional chains, deja vu, and automatic sleep"
 readme = "README.md"
 license = "Apache-2.0"
 authors = [
@@ -15,16 +15,22 @@ requires-python = ">=3.10"
 dependencies = [
     "numpy>=1.24",
     "scipy>=1.10",
+    "fastembed>=0.4",
+    "mcp>=1.0",
 ]
 keywords = [
+    "mcp",
+    "mcp-server",
+    "agent-skill",
     "rag",
     "llm-memory",
     "long-term-memory",
+    "claude-desktop",
+    "cursor",
     "local-llm",
     "lm-studio",
     "ollama",
     "openai-proxy",
-    "edge-ai",
     "associative-memory",
     "holographic-memory",
 ]
@@ -45,6 +51,7 @@ Repository = "https://github.com/Volk-Arch/wavememory"
 Issues = "https://github.com/Volk-Arch/wavememory/issues"
 
 [project.scripts]
+wavememory-mcp = "wavememory.mcp_server:main"
 wavememory-proxy = "wavememory.proxy:main"
 wavememory-bench = "wavememory.bench:main"
 wavememory-shell = "wavememory.shell:main"

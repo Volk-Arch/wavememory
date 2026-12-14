@@ -1,23 +1,29 @@
 # Copyright 2026 Igor Kriusov
 # Licensed under the Apache License, Version 2.0 (the "License").
-"""Семантический эмбеддер для WaveMemory через стандартный OpenAI-совместимый `/v1/embeddings` API.
+"""Семантический эмбеддер для WaveMemory:
 
-Без тяжёлых зависимостей (только stdlib `urllib` + `numpy`). Работает с LM Studio, Ollama, vLLM,
-OpenAI и любым совместимым сервером, а также принимает пользовательскую функцию `fn(texts) -> (B, D)`.
+  - `LocalEmbedder` (по умолчанию) — встроенный локальный ONNX-эмбеддер через `fastembed`
+    (`sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2`, 50+ языков, CPU, без GPU и серверов);
+  - `OpenAIEmbedder` — клиент `/v1/embeddings` для LM Studio, Ollama, vLLM и OpenAI;
+  - `CallableEmbedder` — обёртка над произвольной функцией `fn(texts) -> (B, D)`.
 """
 from __future__ import annotations
 
 import json
+import os
 import urllib.request
 from typing import Any, Callable, Protocol, Sequence
 
 import numpy as np
 
+DEFAULT_LOCAL_MODEL = "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2"
+_LOCAL_SINGLETON: dict[str, "LocalEmbedder"] = {}
+
 
 class Embedder(Protocol):
     """Минимальный интерфейс эмбеддера: список текстов → матрица единичных векторов `(B, D)` float32."""
 
-    dim: int
+    dim: int | None
     model: str
 
     def embed(self, texts: Sequence[str], *, is_query: bool = False) -> np.ndarray: ...
@@ -29,6 +35,88 @@ def _l2_normalize(x: np.ndarray) -> np.ndarray:
         arr = arr[None, :]
     nrm = np.linalg.norm(arr, axis=1, keepdims=True)
     return arr / np.maximum(nrm, 1e-9)
+
+
+class LocalEmbedder:
+    """Встроенный локальный ONNX-эмбеддер (`fastembed`, CPU, без PyTorch, без серверов и API-ключей).
+
+    По умолчанию использует `sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2` (384d, 50+ языков).
+    Поддерживает `lazy=True` (скачивание/инициализация ONNX-сессии при первом вызове `embed()`).
+    """
+
+    def __init__(
+        self,
+        model: str = DEFAULT_LOCAL_MODEL,
+        cache_dir: str | None = None,
+        threads: int | None = None,
+        lazy: bool = False,
+    ):
+        self.model = str(model or DEFAULT_LOCAL_MODEL)
+        self.cache_dir = cache_dir or os.environ.get("WAVEMEMORY_MODEL_CACHE") or None
+        self.threads = threads
+        self._engine: Any = None
+        self._cache: dict[tuple[bool, str], np.ndarray] = {}
+        self.dim: int | None = None
+        self._query_prefix = "query: " if "e5" in self.model.lower() else ("search_query: " if "nomic" in self.model.lower() else "")
+        self._doc_prefix = "passage: " if "e5" in self.model.lower() else ("search_document: " if "nomic" in self.model.lower() else "")
+        if not lazy:
+            self.ensure_ready()
+
+    def ensure_ready(self) -> int:
+        if self._engine is None:
+            from fastembed import TextEmbedding
+
+            kw: dict[str, Any] = {"model_name": self.model}
+            if self.cache_dir:
+                kw["cache_dir"] = self.cache_dir
+            if self.threads is not None:
+                kw["threads"] = int(self.threads)
+            self._engine = TextEmbedding(**kw)
+        if self.dim is None:
+            probe = next(iter(self._engine.embed(["ok"])))
+            self.dim = int(np.asarray(probe).shape[-1])
+        return int(self.dim)
+
+    def embed(self, texts: Sequence[str], *, is_query: bool = False) -> np.ndarray:
+        if not texts:
+            return np.zeros((0, int(self.dim or 0)), dtype=np.float32)
+        if self._engine is None or self.dim is None:
+            self.ensure_ready()
+        out: list[np.ndarray | None] = [None] * len(texts)
+        missing_idx: list[int] = []
+        missing_txt: list[str] = []
+        prefix = self._query_prefix if is_query else self._doc_prefix
+        for i, t in enumerate(texts):
+            s = (t or "").strip()
+            key = (bool(is_query), s)
+            hit = self._cache.get(key)
+            if hit is not None:
+                out[i] = hit
+            else:
+                missing_idx.append(i)
+                missing_txt.append(f"{prefix}{s}" if prefix else s)
+        if missing_txt:
+            raw = list(self._engine.embed(missing_txt))
+            vecs = _l2_normalize(np.asarray(raw, dtype=np.float32))
+            if self.dim is None:
+                self.dim = int(vecs.shape[1])
+            for idx, v in zip(missing_idx, vecs):
+                out[idx] = v
+                if len(self._cache) < 8192:
+                    self._cache[(bool(is_query), (texts[idx] or "").strip())] = v
+        return np.stack([v for v in out if v is not None], axis=0).astype(np.float32)
+
+
+def get_local_embedder(model: str = DEFAULT_LOCAL_MODEL, *, lazy: bool = False) -> LocalEmbedder:
+    """Возвращает кэшированный экземпляр `LocalEmbedder` для данной модели (не грузит ONNX повторно)."""
+    key = str(model or DEFAULT_LOCAL_MODEL)
+    hit = _LOCAL_SINGLETON.get(key)
+    if hit is None:
+        hit = LocalEmbedder(model=key, lazy=lazy)
+        _LOCAL_SINGLETON[key] = hit
+    elif not lazy and hit.dim is None:
+        hit.ensure_ready()
+    return hit
 
 
 def detect_embedding_model(base_url: str, api_key: str = "local", timeout: float = 4.0) -> str | None:
@@ -223,15 +311,20 @@ class CallableEmbedder:
         return np.stack([v for v in out if v is not None], axis=0).astype(np.float32)
 
 
-def coerce_embedder(embedder: Any) -> Embedder:
-    """Приводит аргумент (`Embedder`, URL-строку или callable) к единому интерфейсу `Embedder`."""
+def coerce_embedder(embedder: Any = None) -> Embedder:
+    """Приводит аргумент (`None`, `Embedder`, URL-строку или callable) к единому интерфейсу `Embedder`.
+
+    При `embedder=None` или `embedder="local"` возвращает встроенный `LocalEmbedder` (`fastembed` ONNX).
+    """
     if embedder is None:
-        raise ValueError(
-            "WaveMemory requires an `embedder` (single semantic+holographic path). "
-            "Pass OpenAIEmbedder('http://127.0.0.1:1234/v1'), a URL string, or a callable `fn(texts) -> (B, D)`."
-        )
+        return get_local_embedder(lazy=False)
     if isinstance(embedder, str):
-        return OpenAIEmbedder(base_url=embedder)
+        s = embedder.strip()
+        if not s or s.lower() == "local":
+            return get_local_embedder(lazy=False)
+        if s.startswith(("http://", "https://")):
+            return OpenAIEmbedder(base_url=s)
+        return get_local_embedder(model=s, lazy=False)
     if callable(embedder) and not hasattr(embedder, "embed"):
         return CallableEmbedder(embedder)
     if hasattr(embedder, "embed") and hasattr(embedder, "dim"):
