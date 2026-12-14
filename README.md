@@ -13,7 +13,7 @@ Drop-in OpenAI-compatible proxy for **LM Studio / Ollama / vLLM** that turns any
 - **20 / 20 (100%)** forward directional recall, **0 / 20 (0%)** false reverse matches (100 causal pairs).
 - **Paraphrase & cross-lingual recall (`nomic-embed-text-v2-moe`):** **10/16 top-1, 13/16 top-3 (81.2%)** on hard EN/RU/cross-lingual paraphrases (up from 2/16 lexical-only), while preserving role binding (`cat chases fox` ≠ `fox chases cat`).
 - **10 MB RAM** (`medium` profile), **0 vector DB**, **NumPy + SciPy only** (calls your local LM Studio / Ollama `/v1/embeddings` via stdlib `urllib`).
-- **Sleep consolidation (2×8h):** 40 / 40 one-off noise items pruned automatically while important/repeated facts survive — even when recalled by a paraphrase with zero shared words (`lighthouse launch code` ← `"secret password for the coastal tower"`).
+- **Sleep consolidation (2×8h) & Deja Vu (relearning savings):** 40 / 40 one-off noise items pruned automatically while important/repeated facts survive — even when recalled by a paraphrase with zero shared words (`lighthouse launch code` ← `"secret password for the coastal tower"`). If an ordinary fact fades from `_items` after 4 sleeps (32h) and reappears later, deep hologram layers (`M_assoc[1..4]`) recognize it via `z_score ≥ 3.5` (**AUROC = 1.0000** on `nomic-embed-text-v2-moe`: 15/15 exact + 5/5 paraphrases, 0/15 false positives) and automatically promote it to `hits = 2`.
 - **Live LM Studio test (`qwen/qwen3-8b`, minimal `1024`-token context):** auto-detected `1024` tokens, survived 39 messages (>2× context overflow) with SSE streaming and automatic sleep, recalled **3 / 3** evicted facts both before and after proxy restart in an empty chat.
 
 > **Honest boundary:** For billions of documents, FAISS / HNSW is faster and more accurate. WaveMemory is built for **edge & local LLMs**: directional links, `O(1)` fixed footprint, zero external database, and sleep-based forgetting of noise.
@@ -103,6 +103,64 @@ Want to test live long-term memory right away without configuring any GUI client
    - Type `:new` to wipe the chat history (simulating a brand-new empty chat).
    - Ask: `What is the lighthouse launch code?` — WaveMemory retrieves it automatically.
    - You can even stop and restart `wavememory-proxy` — it reloads `~/.wavememory/mem.wmem` automatically and still remembers.
+
+---
+
+## How Memory, Sleep & Deja Vu Work
+
+WaveMemory combines two coupled layers: **fixed-size 10D holographic matrices** `M_dir` and `M_assoc` of shape `(5, N, K)` (Benna–Fusi 5-vessel cascade, `O(1)` RAM) and a **live episode catalog** (`_items`).
+
+```text
+[1. Text input]  (chat turn / fact / document chunk)
+       │
+       ▼
+[2. estimate_salience()]  (in SleepContextManager / wavememory-shell)
+       │  • "ok", "thanks", "got it"      → sal = 0.45  (chatter)
+       │  • ordinary meaningful turn      → sal = 1.00  (episodic buffer)
+       │  • IP / port / path / code / ID  → sal = 1.35  (concrete fact)
+       │  • "remember / password / rule"  → sal = 1.60  (explicitly important)
+       ▼
+[3. mem.add(text, salience)]
+       ├─► (A) Matches a LIVE item in _items (sim > 0.90 & role > 0.92)?
+       │         └─► hits += 1, strength += sal, reinforce M_assoc[0]
+       │
+       └─► (B) Not in live _items → DEJA VU check in deep hologram M_assoc[1..4]:
+                 z_score = (fam(z) − μ_bg) / σ_bg   (calibrated on 12 null probes)
+                 • if _sleep_cycles > 0 and z_score ≥ 3.5:
+                     DEJA VU!  → hits = 2, strength = 1.35 · sal, meta["deja_vu"] = True
+                     (immediately protected from the next sleep!)
+                 • else:
+                     brand new → hits = 1, strength = sal
+                 └─► write ONLY to fast level 0: M_assoc[0] += Δ,  M_dir[0] += Δ
+                 └─► append to _items,  _pressure += sal
+       │
+       ▼
+[4. mem.recall(query)]  (during conversation)
+       ├─► Reads weighted sum _tot = Σ C_i · M[i]  (C = [1, 2, 4, 8, 16]):
+       │     hybrid = 0.40·wave + 0.35·emb + 0.25·role
+       │            + 0.35·M_assoc + 0.25·M_dir[1+2 hop] + 0.40·bridge
+       └─► RECONSOLIDATION (when score ≥ 0.42):
+             hits += 1, strength += 0.35, gentle reinforce M_assoc[0] (+0.25)
+             (recalled buffer facts graduate into long-term protection!)
+       │
+       ▼
+[5. mem.sleep(hours=8)]  (auto when _pressure ≥ 24.0, or manual)
+       ├─► (1) Exact Benna–Fusi diffusion: M_dir, M_assoc = expm(M · Δt) @ stack
+       │         • signal flows deeper: 0 (~1m) → 1 (~8m) → 2 (~1h) → 3 (~8.5h) → 4 (~2.8d)
+       │         • 98.4% of hologram energy survives 8h sleep; 64.2% survives 72h
+       ├─► (2) Rebuild _dir_tot, _assoc_tot = Σ C_i · M[i] and reset background cache
+       ├─► (3) 3-tier catalog pruning of _items:
+       │         • chatter  (sal ≤ 0.65, hits = 1) → ×0.10 → PRUNED on 1st sleep
+       │         • buffer   (sal = 1.00, hits = 1) → ×0.58 → survives 2–3 sleeps, then
+       │             pruned from _items (its deep wave shadow stays in M_assoc[1..4] for DEJA VU!)
+       │         • important / recalled (sal ≥ 1.3 or hits ≥ 2) → PROTECTED
+       └─► (4) _sleep_cycles += 1,  _pressure = 0.0
+```
+
+**Why 5 levels (`C = [1, 2, 4, 8, 16]`, conductances `g_i = 4^(−i) / 60 s`):**
+- **Level 0 (~1 min)** is the only write entry point during wakefulness (`stack[0] += Δ`).
+- **Levels 1–4 (~8 min → ~1 h → ~8.5 h → ~2.8 days)** receive signal only via `expm(M · Δt)` diffusion during `sleep()`, and carry exponentially larger readout weight (`×2` to `×16`). Because the drain sits at level 4 rather than level 0, one-off noise gets pruned from `_items` while repeated or important facts consolidate deep and even self-repair the fast layer after noisy bursts.
+- Use `mem.familiarity(text)` (or `:fam <text>` in `wavememory-shell`) to inspect per-level resonance, calibrated `z_score`, and `deja_vu` directly from the 5 hologram layers.
 
 ---
 
