@@ -521,17 +521,28 @@ class HolographicMemory:
         allowed = ({str(namespace)} | ({"global"} if include_global else set())) if namespace is not None else None
         W = np.stack(self._waves, axis=0)
         E = np.stack(self._embs, axis=0)
+        # Directed basis (matches remember_pair / link_cause) AND wave basis (matches link_prev)
+        W_dir = np.stack([self.encode(it.text, role_weight=0.65, for_directed=True) for it in self._items], axis=0)
+        U_dir = np.stack([self.lat.hop(w) for w in W_dir], axis=0)
+        sa_dir = np.maximum(0.0, np.real(W_dir.conj() @ y_fwd) / (self.n * yf_n)) if yf_n > 1e-9 else np.zeros(len(self._items))
+        sb_dir = np.maximum(0.0, np.real(U_dir.conj() @ u_bwd) / (self.n * ub_n)) if ub_n > 1e-9 else np.zeros(len(self._items))
+
         y_fw = self._bond_read(self._dir_tot, za_sem)
         u_bw = self._bond_read_back(self._dir_tot, zb_sem)
         yfw_n = float(np.linalg.norm(y_fw)) / np.sqrt(float(self.n))
         ubw_n = float(np.linalg.norm(u_bw)) / np.sqrt(float(self.n))
         U_W = np.stack([self.lat.hop(w) for w in self._waves], axis=0)
-        sa_d = np.maximum(0.0, np.real(W.conj() @ y_fw) / (self.n * yfw_n)) if yfw_n > 1e-9 else np.zeros(len(self._items))
-        sb_d = np.maximum(0.0, np.real(U_W.conj() @ u_bw) / (self.n * ubw_n)) if ubw_n > 1e-9 else np.zeros(len(self._items))
+        sa_w = np.maximum(0.0, np.real(W.conj() @ y_fw) / (self.n * yfw_n)) if yfw_n > 1e-9 else np.zeros(len(self._items))
+        sb_w = np.maximum(0.0, np.real(U_W.conj() @ u_bw) / (self.n * ubw_n)) if ubw_n > 1e-9 else np.zeros(len(self._items))
+
+        sa_d = np.maximum(sa_dir, sa_w)
+        sb_d = np.maximum(sb_dir, sb_w)
         sa_s = np.maximum(0.0, 0.55 * (E @ ea) + 0.45 * (np.real(W.conj() @ ya_ass) / (self.n * ya_n) if ya_n > 1e-9 else 0.0))
         sb_s = np.maximum(0.0, 0.55 * (E @ eb) + 0.45 * (np.real(W.conj() @ yb_ass) / (self.n * yb_n) if yb_n > 1e-9 else 0.0))
         sa, sb = np.maximum(sa_d, sa_s), np.maximum(sb_d, sb_s)
-        sc_all = np.sqrt(sa * sb) + 0.35 * np.sqrt(sa_d * sb_d)
+        sc_d = np.sqrt(sa_d * sb_d)
+        sc_a = np.sqrt(sa_s * sb_s)
+        sc_all = np.maximum(sc_d, 0.70 * sc_a) + 0.30 * np.minimum(sc_d, sc_a)
         for idx in np.argsort(-sc_all).tolist():
             it = self._items[idx]
             if it.text.strip().lower() in exclude:
@@ -687,7 +698,7 @@ class HolographicMemory:
         # Если z-score над фоном нуль-зондов >= 3.5 — сразу присваиваем `hits = 2` (как повторно встреченной!).
         deja_vu = False
         deja_z = 0.0
-        if self._sleep_cycles > 0 and self._null_probes:
+        if self._sleep_cycles > 0 and self._null_probes and float(salience) >= 0.85:
             mu_bg, sd_bg = self._assoc_background()
             val_dv = float(np.real(np.vdot(z_assoc, self._bond_read(self._assoc_tot, z_assoc)))) / float(self.n)
             deja_z = (val_dv - mu_bg) / sd_bg
@@ -1203,17 +1214,29 @@ class HolographicMemory:
                 inst._dir_tot = np.tensordot(inst._C, inst.M_dir, axes=([0], [0])).astype(np.complex64)
                 inst._assoc_tot = np.tensordot(inst._C, inst.M_assoc, axes=([0], [0])).astype(np.complex64)
                 saved_embs = ld("item_embs")
-                for row, ev in zip(meta["items"], saved_embs):
-                    ev_n = ev / max(float(np.linalg.norm(ev)), 1e-9)
-                    it = MemoryItem(
-                        item_id=int(row["id"]), text=row["text"], role=row["role"],
-                        salience=float(row["salience"]), hits=int(row["hits"]), meta=row.get("meta"),
-                    )
-                    inst._items.append(it)
-                    inst._embs.append(ev_n)
-                    inst._waves.append(inst.encode(it.text, is_query=False, emb=ev_n))
-                    inst._role_waves.append(inst._lexical_wave(it.text, role_weight=0.75))
-                    inst._strengths.append(float(row["strength"]))
+                n_it = len(meta["items"])
+                if n_it > 0:
+                    norms = np.maximum(np.linalg.norm(saved_embs, axis=1, keepdims=True), 1e-9)
+                    E_n = (saved_embs / norms).astype(np.float32)
+                    inst._build_rff(int(E_n.shape[1]))
+                    # Batched RFF (10-20x faster load for large/xl profiles)
+                    sem_batch = np.exp(1j * (E_n @ inst._rff_R + inst._rff_b[None, :])).astype(np.complex64)
+                    sw = inst.semantic_weight
+                    lw = 1.0 - sw
+                    for idx_r, row in enumerate(meta["items"]):
+                        it = MemoryItem(
+                            item_id=int(row["id"]), text=row["text"], role=row["role"],
+                            salience=float(row["salience"]), hits=int(row["hits"]), meta=row.get("meta"),
+                        )
+                        z_lex_r = inst._lexical_wave(it.text, role_weight=0.75)
+                        z_lex_s = inst._lexical_wave(it.text, role_weight=0.25)
+                        z_mix = (sw * sem_batch[idx_r] + lw * z_lex_s).astype(np.complex64)
+                        z_mix = (z_mix / np.maximum(np.abs(z_mix), 1e-12)).astype(np.complex64)
+                        inst._items.append(it)
+                        inst._embs.append(E_n[idx_r])
+                        inst._waves.append(z_mix)
+                        inst._role_waves.append(z_lex_r)
+                        inst._strengths.append(float(row["strength"]))
                 inst._rebuild_df()
             else:
                 # Другой эмбеддер или старый v0.1.x файл: мягко переиндексируем все тексты батчем
