@@ -418,18 +418,19 @@ class HolographicMemory:
             return x * (np.sqrt(float(self.n)) / max(float(np.linalg.norm(x)), 1e-9))
 
         zero_e = np.zeros(self.embedder.dim, dtype=np.float32)
+        neg_scale = min(1.0, 0.75 * float(len(pos)) / float(len(neg))) if (pos and neg) else 1.0
         e = sum((self._embed_one(t, is_query=True) for t in pos), zero_e.copy())
-        e -= sum((self._embed_one(t, is_query=True) for t in neg), zero_e.copy())
+        e -= neg_scale * sum((self._embed_one(t, is_query=True) for t in neg), zero_e.copy())
         q_emb = gnorm(e).astype(np.float32)
 
         def comb(role_weight):
             z = sum((self.encode(t, role_weight=role_weight, is_query=True) for t in pos), np.zeros(self.n, dtype=np.complex64))
-            z -= sum((self.encode(t, role_weight=role_weight, is_query=True) for t in neg), np.zeros(self.n, dtype=np.complex64))
+            z -= neg_scale * sum((self.encode(t, role_weight=role_weight, is_query=True) for t in neg), np.zeros(self.n, dtype=np.complex64))
             return wnorm(z).astype(np.complex64)
 
         q_sem, q_role = comb(0.25), comb(0.65)
         zl = sum((self._lexical_wave(t, role_weight=0.75) for t in pos), np.zeros(self.n, dtype=np.complex64))
-        zl -= sum((self._lexical_wave(t, role_weight=0.75) for t in neg), np.zeros(self.n, dtype=np.complex64))
+        zl -= neg_scale * sum((self._lexical_wave(t, role_weight=0.75) for t in neg), np.zeros(self.n, dtype=np.complex64))
         q_lex_role = wnorm(zl).astype(np.complex64)
         return q_emb, q_sem, q_role, q_lex_role
 
@@ -555,6 +556,24 @@ class HolographicMemory:
         zb = self.encode(effect, role_weight=0.65, for_directed=True)
         self._bond_write(self.M_dir, self._dir_tot, za, zb, weight=weight)
         self._pressure += float(weight)
+
+    def link_cause(self, cause: str, item_id: int, weight: float = 1.2) -> bool:
+        """Связывает причину/симптом `cause` с существующим эпизодом `item_id` сразу в обоих базисах `M_dir`
+        (направленный `predict_next`/`bridge` и волновой `recall(query=cause)`)."""
+        cause_s = (cause or "").strip()
+        if not cause_s:
+            return False
+        idx = next((i for i in range(len(self._items) - 1, -1, -1) if self._items[i].item_id == int(item_id)), None)
+        if idx is None:
+            return False
+        it = self._items[idx]
+        self.remember_pair(cause_s, it.text, weight=float(weight))
+        zc = self.encode(cause_s, role_weight=0.65, is_query=False)
+        self._bond_write(self.M_dir, self._dir_tot, zc, self._waves[idx], weight=float(weight))
+        if it.meta is None:
+            it.meta = {}
+        it.meta["cause"] = cause_s
+        return True
 
     def predict_next(
         self,
@@ -863,6 +882,11 @@ class HolographicMemory:
                 if prev_ns is not None:
                     self._bond_write(self.M_dir, self._dir_tot, prev_ns[1], z, weight=0.6 * w)
             self._bond_write(self.M_assoc, self._assoc_tot, self._assoc_wave(it.text, emb), self._assoc_wave(it.text, emb), weight=w)
+            cause_s = (it.meta or {}).get("cause")
+            if cause_s:
+                self.remember_pair(str(cause_s), it.text, weight=max(1.0, w))
+                zc = self.encode(str(cause_s), role_weight=0.65, is_query=False)
+                self._bond_write(self.M_dir, self._dir_tot, zc, z, weight=max(1.0, w))
             self._waves.append(z)
             self._role_waves.append(zr)
             self._embs.append(emb)
@@ -947,7 +971,7 @@ class HolographicMemory:
             sc_bridge = np.sqrt(sa_p * sb_p)
         strength = np.asarray(self._strengths, dtype=np.float32)
         boost = np.minimum(1.35, 0.75 + 0.20 * np.log1p(np.maximum(strength, 0.0)))
-        score = (sc_direct + 0.35 * np.maximum(0.0, sc_assoc) + 0.25 * sc_dir + 0.40 * sc_bridge) * boost
+        score = (sc_direct + 0.35 * np.maximum(0.0, sc_assoc) + 0.38 * sc_dir + 0.40 * sc_bridge) * boost
         if positive or negative:
             # композиция ищет остаток (аналогию d), а не сами термы запроса a/b/c
             qterms = {str(t).strip().lower() for t in (positive or []) + (negative or []) if t}
@@ -958,16 +982,29 @@ class HolographicMemory:
             mask = np.asarray([(it.meta or {}).get("ns", "default") in allowed for it in self._items], dtype=bool)
             score = np.where(mask, score, -1.0)
         order = np.argsort(-score)[: int(top_k)]
+        valid_scores = [float(score[i]) for i in order.tolist() if float(score[i]) >= float(min_score)]
+        if len(valid_scores) >= 2 and valid_scores[0] > 1e-9:
+            top_vis = (valid_scores[0] - max(0.0, valid_scores[1])) / valid_scores[0]
+        elif len(valid_scores) == 1:
+            top_vis = 1.0
+        else:
+            top_vis = 0.0
         exp_n = max(0, int(expand_neighbors))
         out = []
         is_composed = bool(positive or negative)
-        for idx in order.tolist():
+        for rank, idx in enumerate(order.tolist()):
             s_val = float(score[idx])
             if s_val < float(min_score):
                 continue
             it = self._items[idx]
-            # Биологическая реконсолидация: уверенное припоминание укрепляет след (hits += 1 + подпитка M_assoc)
-            if reconsolidate and not is_composed and s_val >= float(reconsolidate_min_score):
+            # Биологическая реконсолидация: укрепляем ТОЛЬКО уверенный top-1 (не раздуваем hits на промахах!)
+            if (
+                rank == 0
+                and reconsolidate
+                and not is_composed
+                and s_val >= float(reconsolidate_min_score)
+                and (top_vis >= 0.08 or len(valid_scores) == 1)
+            ):
                 it.hits += 1
                 self._strengths[idx] = min(5.0, float(self._strengths[idx]) + 0.35)
                 za_r = self._assoc_wave(it.text, self._embs[idx])

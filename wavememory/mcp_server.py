@@ -51,7 +51,12 @@ def detect_project_namespace(cwd: str | Path | None = None) -> str:
                 return _clean_ns(name)
     except Exception:
         pass
-    name = base.resolve().name
+    resolved = base.resolve()
+    name = resolved.name
+    # Avoid bogus namespaces when an IDE (VS Code / Cursor / Windsurf) spawns MCP from its own install dir
+    low_path = str(resolved).lower()
+    if any(m in low_path for m in ("program files", "microsoft vs code", "applications", "system32")):
+        return "global"
     return _clean_ns(name) if name else "global"
 
 
@@ -145,9 +150,8 @@ class WaveMemoryService:
                 primary_id = self.memory.add(body, role="note", salience=sal, namespace=ns)
                 chunks = 1
             linked_cause = False
-            if cause and str(cause).strip():
-                self.memory.remember_pair(str(cause).strip(), body, weight=max(1.2, sal))
-                linked_cause = True
+            if cause and str(cause).strip() and primary_id >= 0:
+                linked_cause = self.memory.link_cause(str(cause).strip(), primary_id, weight=max(1.2, sal))
             stored_item = next((it for it in reversed(self.memory._items) if it.item_id == primary_id), None)
             deja_vu = bool(stored_item and (stored_item.meta or {}).get("deja_vu"))
             res: dict[str, Any] = {
@@ -265,6 +269,9 @@ def create_mcp_server(service: WaveMemoryService) -> Any:
         name="wavememory",
         instructions=(
             "WaveMemory gives you persistent, self-consolidating long-term memory across sessions. "
+            "Always pass `namespace='<current_repo_or_workspace_folder>'` for project-specific memories "
+            "(IDEs often spawn MCP outside the repo directory) and `namespace='global'` for user-wide preferences. "
+            "Every `recall` automatically includes `'global'` alongside the project namespace. "
             "Call `recall` before answering project-specific questions or making changes to retrieve prior "
             "decisions, bug fixes, and 1-2 hop consequences; use `exclude` for 'like X, not Y' lookups or "
             "`between=['A','B']` to intersect two concept clouds. "

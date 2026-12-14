@@ -20,6 +20,11 @@ Chunking, directed chaining, 2-hop transitivity, deja vu recognition, sleep cons
 2. **After agreeing on an architectural decision, convention, or user preference** — call `remember(text="<concise decision>")` (pass `namespace="global"` for user preferences that apply across all repositories).
 3. **When ingesting a long spec or key code block** — pass the full text directly to `remember(text=...)`; long inputs are automatically split into a linked chain of chunks.
 
+## Namespaces (project isolation + shared global)
+
+- **Always pass `namespace="<workspace_folder_name>"`** (from your current working directory, e.g. `"Commit_Labs"`, `"wavememory"`) on project-specific `remember` and `recall` calls — IDEs like VS Code/Cline often spawn MCP servers from their install directory instead of the repository root.
+- **Use `namespace="global"`** for cross-project user preferences (language, formatting, workflow rules). Every `recall` automatically includes `global` alongside the requested project namespace.
+
 ## Guidelines
 
 - Keep memories concise and factual (avoid saving transient greetings or raw terminal noise).
