@@ -34,7 +34,19 @@ That's it. By default `wavememory-mcp` uses:
 - **`xl` profile by default** (~120 MB RAM, ~65 000 entries, disk-cached 10D lattice) + automatic project namespace detection (`--namespace auto` from git root / folder name) while always seeing `global` facts.
 - **Everything else is automatic:** long-document chunking into directed chains, 2-hop wave transitivity (`A → B → C`), two-cloud bridge intersection (`between=["A", "B"]`), anchor subtraction (`exclude=["X"]`), reconsolidation on recall, deja vu recognition on relearning, Benna–Fusi sleep consolidation, and atomic `.wmem` persistence to `~/.wavememory/mcp.wmem`.
 
-Want your agent to use `remember` / `recall` proactively without reminding it? Copy [`skills/wavememory/SKILL.md`](https://github.com/Volk-Arch/wavememory/blob/main/skills/wavememory/SKILL.md) into `.claude/skills/wavememory/SKILL.md`, `.cursor/rules/`, or `.clinerules/`.
+### Adding the Agent Skill (optional — basic instructions are already built into MCP)
+
+Even without installing the skill file, `wavememory-mcp` injects built-in MCP `instructions` automatically. To give your coding agent the full workflow habit, install the skill with one command:
+
+```bash
+npx skills add Volk-Arch/wavememory
+```
+
+Or copy [`skills/wavememory/SKILL.md`](https://github.com/Volk-Arch/wavememory/blob/main/skills/wavememory/SKILL.md) manually:
+- **Claude Code:** `~/.claude/skills/wavememory/SKILL.md` (or `.claude/skills/wavememory/SKILL.md` in a repo)
+- **Cline:** `~/.cline/skills/wavememory/SKILL.md` (or `.clinerules/wavememory.md`)
+- **Cursor:** `.cursor/rules/wavememory.mdc`
+- **Claude Desktop:** paste into *Project Instructions* (or rely on built-in MCP `instructions`)
 
 ---
 

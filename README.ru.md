@@ -34,7 +34,19 @@ pip install wavememory
 - **Профиль `xl` по умолчанию** (~120 МБ RAM, ~65 000 записей, кэш 10D-решётки на диске) + авто-разделение по имени проекта (`--namespace auto` по корню git / папке) при сохранении видимости общих `global`-фактов.
 - **Вся физика работает автоматом:** нарезка длинных текстов в направленные цепи чанков, 2-шаговая волновая транзитивность (`A → B → C`), пересечение двух облаков (`between=["A", "B"]`), вычитание якоря (`exclude=["X"]`), реконсолидация при припоминании, «дежавю» при переучивании, сон Benna–Fusi и фоновое сохранение в `~/.wavememory/mcp.wmem`.
 
-Чтобы агент сам знал, когда вызывать `remember` и `recall`, скопируйте готовый скил [`skills/wavememory/SKILL.md`](https://github.com/Volk-Arch/wavememory/blob/main/skills/wavememory/SKILL.md) в `.claude/skills/wavememory/SKILL.md`, `.cursor/rules/` или `.clinerules/`.
+### Установка Agent Skill (опционально — базовые инструкции уже вшиты в MCP)
+
+Даже без отдельного файла скилла `wavememory-mcp` сам передаёт агенту встроенные MCP `instructions`. Чтобы закрепить полный рабочий цикл, установите скилл одной командой:
+
+```bash
+npx skills add Volk-Arch/wavememory
+```
+
+Или скопируйте [`skills/wavememory/SKILL.md`](https://github.com/Volk-Arch/wavememory/blob/main/skills/wavememory/SKILL.md) вручную:
+- **Claude Code:** `~/.claude/skills/wavememory/SKILL.md` (или `.claude/skills/wavememory/SKILL.md` в проекте)
+- **Cline:** `~/.cline/skills/wavememory/SKILL.md` (или `.clinerules/wavememory.md`)
+- **Cursor:** `.cursor/rules/wavememory.mdc`
+- **Claude Desktop:** вставьте в *Project Instructions* (или просто полагайтесь на встроенные MCP `instructions`)
 
 ---
 
