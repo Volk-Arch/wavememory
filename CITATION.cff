@@ -8,6 +8,7 @@ authors:
     email: "kriusovia@gmail.com"
 repository-code: "https://github.com/Volk-Arch/wavememory"
 url: "https://github.com/Volk-Arch/wavememory"
+doi: "10.5281/zenodo.25250708"
 version: "0.3.3"
 date-released: "2026-12-15"
 license: "GPL-3.0-only"

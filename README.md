@@ -1,5 +1,9 @@
 # WaveMemory
 
+[![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.25250708.svg)](https://doi.org/10.5281/zenodo.25250708)
+[![PyPI](https://img.shields.io/pypi/v/wavememory)](https://pypi.org/project/wavememory/)
+![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)
+
 [English](https://github.com/Volk-Arch/wavememory/blob/main/README.md) | [Русский](https://github.com/Volk-Arch/wavememory/blob/main/README.ru.md)
 
 **Self-consolidating holographic memory for AI agents & local LLMs — MCP server (`remember` + `recall`), Agent Skill, and OpenAI proxy with built-in multilingual ONNX embeddings, directional chains (`A → B ≠ B → A`), deja vu, and automatic sleep.**
