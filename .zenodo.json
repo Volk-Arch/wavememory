@@ -1,0 +1,34 @@
+{
+  "title": "WaveMemory: Self-Consolidating Holographic Associative Memory MCP Server, Agent Skill, and OpenAI Proxy",
+  "description": "Fixed-RAM (10-120 MB) directional holographic associative memory on a 10D golden quasicrystal (Z[tau]^10) with built-in multilingual ONNX embeddings, 2-hop wave transitivity, two-cloud bridge, compositional positive/negative recall, 5-level Benna-Fusi sleep consolidation, deja-vu relearning, MCP server, and OpenAI-compatible proxy.",
+  "upload_type": "software",
+  "access_right": "open",
+  "license": "GPL-3.0-only",
+  "version": "0.3.3",
+  "creators": [
+    {
+      "name": "Kriusov, Igor"
+    }
+  ],
+  "keywords": [
+    "holographic memory",
+    "associative memory",
+    "quasicrystal",
+    "golden ratio",
+    "Benna-Fusi consolidation",
+    "MCP server",
+    "LLM memory"
+  ],
+  "related_identifiers": [
+    {
+      "identifier": "https://github.com/Volk-Arch/wavememory",
+      "relation": "isSupplementTo",
+      "scheme": "url"
+    },
+    {
+      "identifier": "https://pypi.org/project/wavememory/",
+      "relation": "isIdenticalTo",
+      "scheme": "url"
+    }
+  ]
+}

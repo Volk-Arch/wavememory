@@ -1,0 +1,23 @@
+cff-version: 1.2.0
+message: "If you use this software or memory architecture, please cite this repository."
+title: "WaveMemory: Self-Consolidating Holographic Associative Memory MCP Server, Agent Skill, and OpenAI Proxy"
+type: software
+authors:
+  - family-names: "Kriusov"
+    given-names: "Igor"
+    email: "kriusovia@gmail.com"
+repository-code: "https://github.com/Volk-Arch/wavememory"
+url: "https://github.com/Volk-Arch/wavememory"
+version: "0.3.3"
+date-released: "2026-12-15"
+license: "GPL-3.0-only"
+keywords:
+  - holographic memory
+  - associative memory
+  - quasicrystal
+  - golden ratio
+  - Benna-Fusi consolidation
+  - MCP server
+  - agent skill
+  - LLM memory
+  - directional RAG

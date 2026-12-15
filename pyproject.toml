@@ -4,12 +4,12 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "wavememory"
-version = "0.3.2"
+version = "0.3.3"
 description = "Self-consolidating holographic memory MCP server, Agent Skill & OpenAI proxy — built-in multilingual ONNX embeddings, directional chains, deja vu, and automatic sleep"
 readme = "README.md"
-license = "Apache-2.0"
+license = "GPL-3.0-only"
 authors = [
-    { name = "Igor Kriusov" },
+    { name = "Igor Kriusov", email = "kriusovia@gmail.com" },
 ]
 requires-python = ">=3.10"
 dependencies = [

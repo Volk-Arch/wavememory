@@ -376,4 +376,7 @@ docker run -p 1235:1235 -v wavememory_data:/data \
 
 ## Лицензия
 
-Apache License 2.0 — Copyright 2026 Igor Kriusov. См. [`LICENSE`](https://github.com/Volk-Arch/wavememory/blob/main/LICENSE) и [`NOTICE`](https://github.com/Volk-Arch/wavememory/blob/main/NOTICE).
+Этот проект распространяется под лицензией **GNU GPLv3** для открытых исследований и open-source проектов — Copyright (C) 2026 Igor Kriusov (`kriusovia@gmail.com`). См. [`LICENSE`](https://github.com/Volk-Arch/wavememory/blob/main/LICENSE) и [`NOTICE`](https://github.com/Volk-Arch/wavememory/blob/main/NOTICE).
+
+Если вы хотите использовать архитектуру или код в закрытых коммерческих проектах без раскрытия исходного кода, свяжитесь с автором: `kriusovia@gmail.com`.
+

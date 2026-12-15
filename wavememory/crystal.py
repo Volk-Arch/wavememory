@@ -1,5 +1,5 @@
-# Copyright 2026 Igor Kriusov
-# Licensed under the Apache License, Version 2.0 (the "License").
+# Copyright (C) 2026 Igor Kriusov <kriusovia@gmail.com>
+# Licensed under the GNU General Public License v3.0 (GPL-3.0-only).
 """Геометрия 10D золотого квазикристалла Z[τ]¹⁰ (cut-and-project, 4 толстых + 6 тонких осей) на чистом NumPy + SciPy."""
 from __future__ import annotations
 

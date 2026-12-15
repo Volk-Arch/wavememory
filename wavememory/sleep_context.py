@@ -1,5 +1,5 @@
-# Copyright 2026 Igor Kriusov
-# Licensed under the Apache License, Version 2.0 (the "License").
+# Copyright (C) 2026 Igor Kriusov <kriusovia@gmail.com>
+# Licensed under the GNU General Public License v3.0 (GPL-3.0-only).
 """Sleep-on-Overflow менеджер контекста + drop-in клиент для локальных LLM (LM Studio / Ollama / OpenAI)."""
 from __future__ import annotations
 

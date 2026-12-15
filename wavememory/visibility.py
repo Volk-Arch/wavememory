@@ -1,5 +1,5 @@
-# Copyright 2026 Igor Kriusov
-# Licensed under the Apache License, Version 2.0 (the "License").
+# Copyright (C) 2026 Igor Kriusov <kriusovia@gmail.com>
+# Licensed under the GNU General Public License v3.0 (GPL-3.0-only).
 """Parameter-free top-2 logit visibility for LLM gating and fast softmax-skipping decoding.
 
 For softmax probabilities `p_i = exp(z_i) / Z`, the normalized top-1 vs top-2 visibility

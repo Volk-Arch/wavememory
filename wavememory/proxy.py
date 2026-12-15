@@ -1,5 +1,5 @@
-# Copyright 2026 Igor Kriusov
-# Licensed under the Apache License, Version 2.0 (the "License").
+# Copyright (C) 2026 Igor Kriusov <kriusovia@gmail.com>
+# Licensed under the GNU General Public License v3.0 (GPL-3.0-only).
 """Drop-in OpenAI-compatible HTTP proxy for WaveMemory (Sleep-on-Overflow, pure Python stdlib)."""
 from __future__ import annotations
 
