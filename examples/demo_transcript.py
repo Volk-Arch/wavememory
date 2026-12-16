@@ -6,8 +6,9 @@
 Drives the real MCP server (remember / recall) over stdio JSON-RPC on a
 throwaway memory file and prints an article-ready transcript:
 "I record this -> I ask that -> memory answers", including a free
-paraphrase of a bug symptom, a cross-lingual paraphrase, and honest
-"don't know" abstention on out-of-domain questions.
+paraphrase of a bug symptom, a cross-lingual paraphrase, honest
+"don't know" abstention, and overnight sleep that forgets noise but
+keeps what matters.
 
 Run with any Python that has wavememory installed:
     python examples/demo_transcript.py                 # Russian (default)
@@ -39,7 +40,7 @@ if os.path.exists(MEM):
 
 p = subprocess.Popen(
     [sys.executable, "-m", "wavememory.mcp_server",
-     "--memory", MEM, "--namespace", "demo", "--embed-url", "local"],
+     "--memory", MEM, "--namespace", "demo", "--embed-url", "local", "--size", "small"],
     stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
     text=True, encoding="utf-8", bufsize=1,
 )
@@ -62,7 +63,7 @@ def send(method, params=None, notify=False):
     return None if notify else _id
 
 
-def wait(rid, timeout=120):
+def wait(rid, timeout=180):
     t0 = time.time()
     while time.time() - t0 < timeout:
         for l in out:
@@ -101,6 +102,24 @@ def say(s=""):
 def hr(t=""):
     say("\n" + ("── " + t + " " if t else "") + "─" * max(0, 60 - len(t)))
 
+
+NOISE_RU = [
+    "ок", "спасибо", "понятно", "хорошо", "давай", "угу", "ясно", "принято",
+    "отлично", "супер", "ладно", "договорились", "замётано", "плюс", "ага", "точно",
+    "верно", "именно", "согласен", "быть может", "возможно", "наверное", "думаю да",
+    "пожалуй", "едва ли", "вряд ли", "кто знает", "посмотрим", "как знать", "ну да",
+    "ну нет", "ой", "ай", "эх", "ого", "ничего себе", "вот это да", "да ладно",
+    "не может быть", "серьёзно", "правда", "что ж", "было бы", "едва",
+]
+NOISE_EN = [
+    "ok", "thanks", "got it", "sure", "alright", "nice", "cool", "yes",
+    "fine", "great", "awesome", "yep", "nope", "maybe", "perhaps", "probably",
+    "i think so", "i guess", "doubt it", "who knows", "we'll see", "well yes",
+    "well no", "oh", "ah", "hm", "wow", "no way", "seriously", "really",
+    "indeed", "exactly", "agreed", "right", "correct", "sure thing", "you bet",
+    "kind of", "sort of", "more or less", "barely", "hardly", "so so", "meh",
+    "whatever", "anyway",
+]
 
 C = {
     "ru": {
@@ -153,10 +172,27 @@ C = {
             ("Сцена 7. Ещё один пустой вопрос",
              "курс акций Tesla на сегодня", ""),
         ],
+        "s8": "Сцена 8. Ночь. Память спит и забывает мусор",
+        "s8_intro": (
+            "Я записываю кучу мелкого шума — обрывки разговора, не факты.\n"
+            "А важные решения и починки уже в памяти, и я их вспоминал — они закрепились."
+        ),
+        "noise": NOISE_RU,
+        "s8_sleep": (
+            "   → на {n}-й записи память уснула сама (auto_slept=True):\n"
+            "     было {before} записей → стало {after}. Мусор забыт, важное осталось."
+        ),
+        "s9a": "Сцена 9а. Проверяю: важное уцелело",
+        "s9a_q": "какие библиотеки можно добавлять в проект",
+        "s9a_note": "важный факт, который я вспоминал — защищён от забывания",
+        "s9b": "Сцена 9б. Проверяю: мусор забыт",
+        "s9b_q": "ок",
+        "s9b_note": "это был мусор — память должна была его забыть за ночь",
         "outro": (
             "\n Итог: память находит починку по симптому (даже другими словами\n"
-            " и на другом языке), отвечает на рабочие вопросы и честно говорит\n"
-            " «не знаю» на то, чего в ней нет. Локально, без облака.\n"
+            " и на другом языке), отвечает на рабочие вопросы, честно говорит\n"
+            " «не знаю» на то, чего в ней нет, и за ночь забывает мусор,\n"
+            " оставляя важное. Локально, без облака.\n"
         ),
     },
     "en": {
@@ -208,10 +244,27 @@ C = {
             ("Scene 7. Another empty question",
              "Tesla stock price today", ""),
         ],
+        "s8": "Scene 8. Night. Memory sleeps and forgets the noise",
+        "s8_intro": (
+            "I record a pile of small talk — fragments of conversation, not facts.\n"
+            "The important decisions and fixes are already in memory, and I recalled them — they stuck."
+        ),
+        "noise": NOISE_EN,
+        "s8_sleep": (
+            "   → on record #{n} memory fell asleep on its own (auto_slept=True):\n"
+            "     {before} entries before → {after} after. Noise forgotten, what matters kept."
+        ),
+        "s9a": "Scene 9a. Check: what matters survived",
+        "s9a_q": "which libraries am I allowed to add to the project",
+        "s9a_note": "an important fact I had recalled — protected from forgetting",
+        "s9b": "Scene 9b. Check: the noise is forgotten",
+        "s9b_q": "ok",
+        "s9b_note": "that was noise — memory should have forgotten it overnight",
         "outro": (
             "\n Bottom line: memory finds the fix by symptom (even in other words\n"
-            " and another language), answers working questions, and honestly says\n"
-            " 'I don't know' on what it doesn't have. Local, no cloud.\n"
+            " and another language), answers working questions, honestly says\n"
+            " 'I don't know' on what it doesn't have, and overnight forgets\n"
+            " the noise while keeping what matters. Local, no cloud.\n"
         ),
     },
 }
@@ -265,6 +318,27 @@ def ask(scene, question, note=""):
 
 for scene, q, note in T["queries"]:
     ask(scene, q, note)
+
+# ---- Scene 8: overnight sleep forgets noise, keeps what matters ----
+hr(T["s8"])
+say(T["s8_intro"])
+say()
+prev_total = None
+slept = False
+for i, nt in enumerate(T["noise"]):
+    r = call("remember", {"text": nt, "importance": 0.5, "namespace": "demo"})
+    if r.get("auto_slept"):
+        say(T["s8_sleep"].format(n=i + 1, before=prev_total, after=r.get("total_items")))
+        slept = True
+        break
+    prev_total = r.get("total_items")
+if not slept:
+    say(f"   (auto-sleep not triggered within {len(T['noise'])} noise records; total={prev_total})")
+say()
+
+# ---- Scene 9: important survived, noise forgotten ----
+ask(T["s9a"], T["s9a_q"], T["s9a_note"])
+ask(T["s9b"], T["s9b_q"], T["s9b_note"])
 
 say(L)
 say(T["outro"])

@@ -34,8 +34,8 @@ Watch what happens when I ask — and NOT in the words I recorded.
 I ask: "the wavelet rebuild outputs garbage around ten decibels even though the forward and inverse transforms agree"
    (the record said '~10.9 dB despite an exact roundtrip' — I don't recall those words)
    → recall(query=...)
-   Memory: found=True, z=6.19, confidence=0.9005
-   Top-1 (id=3, score=0.496):
+   Memory: found=True, z=6.04, confidence=0.9255
+   Top-1 (id=3, score=0.483):
       "Wavelet 5/3 gotcha: run the inverse lifting only at the 0..255 scale; divide by 255 at the very end. The +2 constant in (d_prev+d+2)//4 is scale-bound."
 
 
@@ -43,16 +43,16 @@ I ask: "the wavelet rebuild outputs garbage around ten decibels even though the 
 I ask: "сервер загружен на 100% в полночь"
    (the symptom was stored in English as 'CPU usage spikes to 100% every midnight'; I ask in Russian)
    → recall(query=...)
-   Memory: found=True, z=5.17, confidence=0.8497
-   Top-1 (id=4, score=0.414):
+   Memory: found=True, z=4.99, confidence=0.8762
+   Top-1 (id=4, score=0.399):
       "Load fix: cap the worker pool at 8 and add a 30-second timeout per request."
 
 
 ── Scene 5. An ordinary working question ───────────────────────
 I ask: "which libraries am I allowed to add to the project"
    → recall(query=...)
-   Memory: found=True, z=3.41, confidence=0.0426
-   Top-1 (id=1, score=0.273):
+   Memory: found=True, z=3.34, confidence=0.0469
+   Top-1 (id=1, score=0.267):
       "Project dependencies are numpy, scipy, pillow only. No neural networks or heavy libraries."
 
 
@@ -70,10 +70,36 @@ I ask: "Tesla stock price today"
    Memory: found=False — "I don't know, it's not in memory."
            (confidence=0.0, memories=[])
 
+
+── Scene 8. Night. Memory sleeps and forgets the noise ─────────
+I record a pile of small talk — fragments of conversation, not facts.
+The important decisions and fixes are already in memory, and I recalled them — they stuck.
+
+   → on record #34 memory fell asleep on its own (auto_slept=True):
+     37 entries before → 4 after. Noise forgotten, what matters kept.
+
+
+── Scene 9a. Check: what matters survived ──────────────────────
+I ask: "which libraries am I allowed to add to the project"
+   (an important fact I had recalled — protected from forgetting)
+   → recall(query=...)
+   Memory: found=True, z=3.09, confidence=0.0456
+   Top-1 (id=1, score=0.247):
+      "Project dependencies are numpy, scipy, pillow only. No neural networks or heavy libraries."
+
+
+── Scene 9b. Check: the noise is forgotten ─────────────────────
+I ask: "ok"
+   (that was noise — memory should have forgotten it overnight)
+   → recall(query=...)
+   Memory: found=False — "I don't know, it's not in memory."
+           (confidence=0.0, memories=[])
+
 ================================================================
 
  Bottom line: memory finds the fix by symptom (even in other words
- and another language), answers working questions, and honestly says
- 'I don't know' on what it doesn't have. Local, no cloud.
+ and another language), answers working questions, honestly says
+ 'I don't know' on what it doesn't have, and overnight forgets
+ the noise while keeping what matters. Local, no cloud.
 
 ================================================================
