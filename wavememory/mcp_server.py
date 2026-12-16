@@ -60,22 +60,28 @@ def detect_project_namespace(cwd: str | Path | None = None) -> str:
     return _clean_ns(name) if name else "global"
 
 
-def _resolve_embedder(embed_url: str, embed_model: str, api_key: str):
-    """Resolves embedder: 'auto' (default: local LM Studio/Ollama if up, else built-in ONNX),
-    'local' (built-in fastembed ONNX), or explicit http://.../v1 URL."""
-    url = (embed_url or "auto").strip()
-    if url.lower() in ("local", "onnx", "fastembed"):
-        model = DEFAULT_LOCAL_MODEL if (not embed_model or embed_model.lower() == "auto") else embed_model
-        return get_local_embedder(model=model, lazy=True)
-    if url.lower() in ("auto", ""):
+def _resolve_embedder(
+    embed_url: str,
+    embed_model: str,
+    api_key: str,
+    preferred_model: str = "",
+):
+    """Resolves embedder: 'local' (default: built-in fastembed ONNX, always stable),
+    'auto' (local LM Studio/Ollama if up, else built-in ONNX), or explicit http://.../v1 URL."""
+    url = (embed_url or "local").strip()
+    local_model = DEFAULT_LOCAL_MODEL if (not embed_model or embed_model.lower() == "auto") else embed_model
+    if url.lower() in ("", "local", "onnx", "fastembed"):
+        return get_local_embedder(model=local_model, lazy=True)
+    if url.lower() == "auto":
+        if preferred_model and preferred_model == local_model:
+            return get_local_embedder(model=local_model, lazy=True)
         found_url, _ = probe_local_upstream(DEFAULT_UPSTREAMS, api_key=api_key, timeout=0.35)
         if found_url:
             try:
                 return OpenAIEmbedder(base_url=found_url, model=embed_model or "auto", api_key=api_key, lazy=False)
             except Exception:
                 pass
-        model = DEFAULT_LOCAL_MODEL if (not embed_model or embed_model.lower() == "auto") else embed_model
-        return get_local_embedder(model=model, lazy=True)
+        return get_local_embedder(model=local_model, lazy=True)
     return OpenAIEmbedder(base_url=url, model=embed_model or "auto", api_key=api_key, lazy=True)
 
 
@@ -337,8 +343,8 @@ def main() -> int:
                    help="Path to .wmem file (default: ~/.wavememory/mcp.wmem)")
     p.add_argument("--namespace", default=os.environ.get("WAVEMEMORY_NAMESPACE", "auto"),
                    help="Default project namespace ('auto' detects git repo / folder name)")
-    p.add_argument("--embed-url", default=os.environ.get("EMBED_URL", "auto"),
-                   help="'auto' (default: local LM Studio/Ollama if running, else built-in ONNX), 'local', or http://.../v1")
+    p.add_argument("--embed-url", default=os.environ.get("EMBED_URL", "local"),
+                   help="'local' (default: built-in multilingual ONNX, always stable), explicit http://.../v1, or 'auto'")
     p.add_argument("--embed-model", default=os.environ.get("EMBED_MODEL", "auto"),
                    help="Embedding model name (default: multilingual MiniLM ONNX)")
     p.add_argument("--embed-api-key", default=os.environ.get("EMBED_API_KEY", "local"))
@@ -349,7 +355,11 @@ def main() -> int:
 
     save_path = Path(args.memory).expanduser() if args.memory else _default_memory_path()
     ns = detect_project_namespace() if str(args.namespace).lower() == "auto" else _clean_ns(args.namespace)
-    emb = _resolve_embedder(args.embed_url, args.embed_model, args.embed_api_key)
+    prev_meta = HolographicMemory.peek_meta(save_path) if save_path.exists() else {}
+    emb = _resolve_embedder(
+        args.embed_url, args.embed_model, args.embed_api_key,
+        preferred_model=str(prev_meta.get("embed_model", "") or ""),
+    )
 
     if save_path.exists():
         mem = HolographicMemory.load(save_path, embedder=emb)

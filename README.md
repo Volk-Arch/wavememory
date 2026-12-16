@@ -217,13 +217,13 @@ WaveMemory combines two coupled layers: **fixed-size 10D holographic matrices** 
 | `--host` | `HOST` | `127.0.0.1` | Bind address (`0.0.0.0` for LAN / Docker) |
 | `--port` | `PORT` | `1235` | Proxy listening port |
 | `--upstream` | `UPSTREAM` | `auto` | Upstream OpenAI-compatible server, or `auto` (auto-probes LM Studio `:1234` → Ollama `:11434` → vLLM `:8000`; starts lazily even if opened later) |
-| `--embed-url` | `EMBED_URL` | *same as `--upstream`* | OpenAI-compatible `/v1/embeddings` server (LM Studio / Ollama / OpenAI) |
-| `--embed-model` | `EMBED_MODEL` | `auto` | Embedding model ID (`auto` picks a loaded embedding model such as `nomic-embed-text`) |
+| `--embed-url` | `EMBED_URL` | `local` | Built-in multilingual ONNX embedder (`local`, always stable), explicit OpenAI-compatible `http://.../v1`, or `auto` |
+| `--embed-model` | `EMBED_MODEL` | `auto` | Embedding model ID (`auto` uses built-in multilingual MiniLM for `local`, or detects a loaded model on an explicit URL) |
 | `--embed-api-key` | `EMBED_API_KEY` | *same as `--api-key`* | Bearer token for `--embed-url` if separate from `--upstream` |
 | `--model` | `MODEL` | `""` *(client's)* | Default model ID if a client omits `model` |
 | `--api-key` | `API_KEY` | `lm-studio` | Upstream Bearer token (client `Authorization` takes precedence) |
 | `--context` | `CONTEXT` | `auto` | Context window in tokens or `auto` (detects from LM Studio / Ollama / vLLM; fallback `8192`). Fresh tail defaults to ~half of the window (`max_window_tokens` in SDK); older turns overflow into WaveMemory. |
-| `--size` | `MEMORY_SIZE` | `medium` | Initial memory profile: `small`, `medium`, `large`, `xl` |
+| `--size` | `MEMORY_SIZE` | `xl` | Initial memory profile for proxy/MCP (`xl` ~120 MB; Python SDK defaults to `medium` ~10 MB) |
 | `--auto-grow` / `--no-auto-grow` | `AUTO_GROW` | `1` *(on)* | Auto-upgrade profile (`small → medium → large → xl`) when nearing ~85% capacity (built-in headroom threshold) without losing items |
 | `--memory` | `MEMORY_PATH` | `~/.wavememory/mem.wmem` | Path to persistent `.wmem` file (saved asynchronously) |
 | `--isolate-chats` | `ISOLATE_CHATS` | `shared` | `shared` (one memory across chats) or `auto` (per-conversation isolation) |

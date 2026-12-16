@@ -17,7 +17,7 @@ import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from .embedder import DEFAULT_LOCAL_MODEL, OpenAIEmbedder, get_local_embedder
+from .embedder import DEFAULT_LOCAL_MODEL, LocalEmbedder, OpenAIEmbedder, get_local_embedder
 from .engine import MEMORY_PROFILES, HolographicMemory
 from .sleep_context import (
     SleepContextManager,
@@ -539,8 +539,8 @@ def main() -> int:
                    help="Optional stronger upstream URL when visibility stays below --visibility-gate after memory recall")
     p.add_argument("--fallback-model", default=os.environ.get("FALLBACK_MODEL", ""),
                    help="Optional stronger model ID for escalation when visibility stays below --visibility-gate")
-    p.add_argument("--embed-url", default=os.environ.get("EMBED_URL", "auto"),
-                   help="Embeddings source: 'auto' (default: upstream /v1/embeddings -> built-in ONNX), 'local', or http://.../v1")
+    p.add_argument("--embed-url", default=os.environ.get("EMBED_URL", "local"),
+                   help="Embeddings source: 'local' (default: built-in multilingual ONNX), explicit http://.../v1, or 'auto'")
     p.add_argument("--embed-model", default=os.environ.get("EMBED_MODEL", "auto"),
                    help="Embedding model ID or 'auto' to detect loaded embedding model")
     p.add_argument("--embed-api-key", default=os.environ.get("EMBED_API_KEY", ""),
@@ -576,22 +576,27 @@ def main() -> int:
         ctx_limit = max(512, int(args.context))
         ctx_src = "manual"
 
+    save_path = Path(args.memory).expanduser() if args.memory else None
+    prev_meta = HolographicMemory.peek_meta(save_path) if (save_path and save_path.exists()) else {}
+    prev_emb_model = str(prev_meta.get("embed_model", "") or "")
+
     emb_url_raw = (args.embed_url or "local").strip()
     emb_url_explicit = emb_url_raw.startswith(("http://", "https://"))
+    m_loc = DEFAULT_LOCAL_MODEL if (not args.embed_model or args.embed_model.lower() == "auto") else args.embed_model
     if emb_url_raw.lower() in ("local", "onnx", "fastembed"):
-        m_loc = DEFAULT_LOCAL_MODEL if (not args.embed_model or args.embed_model.lower() == "auto") else args.embed_model
         embedder = get_local_embedder(model=m_loc, lazy=True)
     elif emb_url_raw.lower() == "auto":
         emb_key = args.embed_api_key or args.api_key
         embedder = None
-        if resolved_up:
+        if prev_emb_model == m_loc:
+            embedder = get_local_embedder(model=m_loc, lazy=True)
+        elif resolved_up:
             try:
                 cand = OpenAIEmbedder(base_url=resolved_up, model=args.embed_model, api_key=emb_key, lazy=False)
                 embedder = cand
             except Exception:
                 embedder = None
         if embedder is None:
-            m_loc = DEFAULT_LOCAL_MODEL if (not args.embed_model or args.embed_model.lower() == "auto") else args.embed_model
             embedder = get_local_embedder(model=m_loc, lazy=True)
     else:
         emb_key = args.embed_api_key or args.api_key
@@ -601,7 +606,6 @@ def main() -> int:
         except Exception as e:
             print(f"NOTE: embedder not ready yet ({e}) — will auto-connect on first request.")
 
-    save_path = Path(args.memory).expanduser() if args.memory else None
     if save_path and save_path.exists():
         mem = HolographicMemory.load(save_path, embedder=embedder)
         mem.auto_grow = bool(args.auto_grow)
@@ -652,10 +656,11 @@ def main() -> int:
         + (f" -> fallback={args.fallback_model or args.fallback_upstream}" if (args.fallback_model or args.fallback_upstream) else "")
         if args.visibility_gate > 0.0 else ""
     )
+    emb_src = "local ONNX" if isinstance(embedder, LocalEmbedder) else (getattr(embedder, "base_url", None) or emb_url_raw)
     emb_display = (
-        f"{embedder.model} (dim={embedder.dim} @ {emb_url})"
+        f"{embedder.model} (dim={embedder.dim} @ {emb_src})"
         if embedder.dim
-        else f"lazy (will auto-connect @ {emb_url})"
+        else f"{embedder.model or 'lazy'} (lazy @ {emb_src})"
     )
     print(
         f"WaveMemory proxy listening on http://{args.host}:{args.port}/v1 -> {up_display}\n"

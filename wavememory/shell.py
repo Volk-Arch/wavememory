@@ -32,15 +32,18 @@ HELP_TEXT = """
 """.strip()
 
 
-def _resolve_embedder(embed_url: str, embed_model: str, api_key: str, offline: bool):
+def _resolve_embedder(embed_url: str, embed_model: str, api_key: str, offline: bool, preferred_model: str = ""):
     if offline:
         return _make_offline_embedder(), "offline-128d (mock)"
     url = (embed_url or "local").strip()
+    m_loc = DEFAULT_LOCAL_MODEL if (not embed_model or embed_model.lower() == "auto") else embed_model
     if url.lower() in ("local", "onnx", "fastembed"):
-        m_loc = DEFAULT_LOCAL_MODEL if (not embed_model or embed_model.lower() == "auto") else embed_model
         emb = get_local_embedder(model=m_loc, lazy=False)
         return emb, f"local ONNX ({emb.model}, {emb.dim}d)"
     if url.lower() == "auto":
+        if preferred_model and preferred_model == m_loc:
+            emb = get_local_embedder(model=m_loc, lazy=False)
+            return emb, f"local ONNX ({emb.model}, {emb.dim}d)"
         found_url, label = probe_local_upstream(DEFAULT_UPSTREAMS, api_key=api_key, timeout=0.4)
         if found_url:
             try:
@@ -48,7 +51,6 @@ def _resolve_embedder(embed_url: str, embed_model: str, api_key: str, offline: b
                 return emb, f"{label} ({found_url}, {emb.model})"
             except Exception:
                 pass
-        m_loc = DEFAULT_LOCAL_MODEL if (not embed_model or embed_model.lower() == "auto") else embed_model
         emb = get_local_embedder(model=m_loc, lazy=False)
         return emb, f"local ONNX ({emb.model}, {emb.dim}d)"
     emb = OpenAIEmbedder(base_url=url, model=embed_model, api_key=api_key, lazy=False)
@@ -214,16 +216,20 @@ def run_shell(mem: HolographicMemory, save_path: Path | None = None, emb_desc: s
 def main() -> int:
     p = argparse.ArgumentParser(description="WaveMemory interactive test shell (no LLM required)")
     p.add_argument("--size", default="xl", choices=list(MEMORY_PROFILES), help="Memory profile (default: xl)")
-    p.add_argument("--embed-url", default=os.environ.get("EMBED_URL", "auto"),
-                   help="'auto' (default: local server -> built-in ONNX), 'local', or http://.../v1")
+    p.add_argument("--embed-url", default=os.environ.get("EMBED_URL", "local"),
+                   help="'local' (default: built-in multilingual ONNX), explicit http://.../v1, or 'auto'")
     p.add_argument("--embed-model", default=os.environ.get("EMBED_MODEL", "auto"))
     p.add_argument("--embed-api-key", default=os.environ.get("EMBED_API_KEY", "local"))
     p.add_argument("--offline", action="store_true", help="Force offline deterministic mock embedder (no server)")
     p.add_argument("--memory", default="", help="Optional .wmem file to load/save")
     args = p.parse_args()
 
-    emb, desc = _resolve_embedder(args.embed_url, args.embed_model, args.embed_api_key, args.offline)
     save_path = Path(args.memory).expanduser() if args.memory else None
+    prev_meta = HolographicMemory.peek_meta(save_path) if (save_path is not None and save_path.exists()) else {}
+    emb, desc = _resolve_embedder(
+        args.embed_url, args.embed_model, args.embed_api_key, args.offline,
+        preferred_model=str(prev_meta.get("embed_model", "") or ""),
+    )
     if save_path is not None and save_path.exists():
         mem = HolographicMemory.load(save_path, embedder=emb)
     else:

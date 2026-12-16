@@ -217,13 +217,13 @@ WaveMemory соединяет два связанных слоя: **гологр
 | `--host` | `HOST` | `127.0.0.1` | Адрес привязки (`0.0.0.0` для LAN / Docker) |
 | `--port` | `PORT` | `1235` | Порт прокси |
 | `--upstream` | `UPSTREAM` | `auto` | OpenAI-совместимый сервер или `auto` (сам находит LM Studio `:1234` → Ollama `:11434` → vLLM `:8000`; стартует лениво, даже если сервер открыть позже) |
-| `--embed-url` | `EMBED_URL` | *как `--upstream`* | OpenAI-совместимый сервер `/v1/embeddings` (LM Studio / Ollama / OpenAI) |
-| `--embed-model` | `EMBED_MODEL` | `auto` | ID модели эмбеддингов (`auto` сам выбирает загруженный эмбеддер вроде `nomic-embed-text`) |
+| `--embed-url` | `EMBED_URL` | `local` | Встроенный многоязычный ONNX-эмбеддер (`local`, всегда стабилен), явный `http://.../v1` (LM Studio / Ollama / OpenAI) или `auto` |
+| `--embed-model` | `EMBED_MODEL` | `auto` | ID модели эмбеддингов (`auto` берёт встроенный MiniLM для `local` или находит загруженную модель по явному URL) |
 | `--embed-api-key` | `EMBED_API_KEY` | *как `--api-key`* | Bearer-токен для `--embed-url`, если он отделён от `--upstream` |
 | `--model` | `MODEL` | `""` *(из клиента)* | Модель по умолчанию, если клиент не передал `model` |
 | `--api-key` | `API_KEY` | `lm-studio` | Bearer-токен для upstream (заголовок клиента имеет приоритет) |
 | `--context` | `CONTEXT` | `auto` | Контекст модели в токенах или `auto` (определяется у LM Studio / Ollama / vLLM; фолбэк `8192`). Под свежий хвост по умолчанию идёт около половины окна (`max_window_tokens` в SDK), старое уходит в WaveMemory. |
-| `--size` | `MEMORY_SIZE` | `medium` | Начальный профиль памяти: `small`, `medium`, `large`, `xl` |
+| `--size` | `MEMORY_SIZE` | `xl` | Начальный профиль памяти для прокси/MCP (`xl` ~120 МБ; в Python SDK по умолчанию `medium` ~10 МБ) |
 | `--auto-grow` / `--no-auto-grow` | `AUTO_GROW` | `1` *(вкл)* | Авто-повышение профиля (`small → medium → large → xl`) при заполнении около 85% ёмкости (встроенный порог запаса) без потери данных |
 | `--memory` | `MEMORY_PATH` | `~/.wavememory/mem.wmem` | Файл памяти `.wmem` (асинхронное сохранение в фоне) |
 | `--isolate-chats` | `ISOLATE_CHATS` | `shared` | `shared` (единая память) или `auto` (авто-изоляция каждой ветки чата) |

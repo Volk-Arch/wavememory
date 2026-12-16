@@ -9,10 +9,10 @@ RUN pip install --no-cache-dir .
 ENV HOST=0.0.0.0 \
     PORT=1235 \
     UPSTREAM=http://host.docker.internal:1234/v1 \
-    EMBED_URL="" \
+    EMBED_URL=local \
     EMBED_MODEL=auto \
     CONTEXT=auto \
-    MEMORY_SIZE=medium \
+    MEMORY_SIZE=xl \
     AUTO_GROW=1 \
     MEMORY_PATH=/data/mem.wmem
 

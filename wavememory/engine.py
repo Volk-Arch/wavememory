@@ -257,6 +257,11 @@ class HolographicMemory:
         self._next_id = 1
         self._sleep_cycles = 0
         self._pressure = 0.0
+        edim0 = getattr(self.embedder, "dim", None)
+        self._embed_dim: int | None = int(edim0) if (edim0 is not None and int(edim0) > 0) else None
+        self._embed_model: str = str(getattr(self.embedder, "model", "") or "")
+        self._reindexing: bool = False
+        self._reindexed_from: str | None = None
 
     def _init_projections(self) -> None:
         rng = np.random.default_rng((self.seed * 2654435761 ^ 0x51A7F3) & 0xFFFFFFFF)
@@ -327,7 +332,60 @@ class HolographicMemory:
         return wave * phi_p
 
     def _embed_one(self, text: str, *, is_query: bool = False) -> np.ndarray:
-        return self.embedder.embed([text], is_query=is_query)[0]
+        vec = self.embedder.embed([text], is_query=is_query)[0]
+        if not self._reindexing:
+            self._ensure_embedder_aligned(int(vec.shape[-1]), str(getattr(self.embedder, "model", "") or ""))
+        return vec
+
+    def _ensure_embedder_aligned(self, active_dim: int, active_model: str = "") -> bool:
+        """Гарантирует, что сохранённые `_embs` и RFF-проекция соответствуют текущему эмбеддеру.
+
+        Если `.wmem` был сохранён с другим эмбеддером (напр. 768d nomic в LM Studio), а сейчас
+        используется другой (напр. встроенный 384d MiniLM ONNX, в т.ч. после `lazy=True`),
+        автоматически переиндексирует все живые записи без падения и без потери данных.
+        """
+        dim_i = int(active_dim)
+        stored_dim = int(self._embs[0].shape[-1]) if self._embs else self._embed_dim
+        rff_dim = int(self._rff_R.shape[0]) if self._rff_R is not None else None
+        model_mismatch = bool(
+            self._items
+            and self._embed_model
+            and active_model
+            and self._embed_model != active_model
+        )
+        dim_mismatch = (stored_dim is not None and stored_dim != dim_i) or (rff_dim is not None and rff_dim != dim_i)
+        if not dim_mismatch and not model_mismatch:
+            if self._embed_dim is None:
+                self._embed_dim = dim_i
+            if not self._embed_model and active_model:
+                self._embed_model = active_model
+            if self._rff_R is None:
+                self._build_rff(dim_i)
+            return False
+        self.reindex()
+        return True
+
+    def reindex(self) -> dict[str, Any]:
+        """Переиндексирует все живые эпизоды под текущий `self.embedder` (с сохранением связей и весов)."""
+        if self._reindexing:
+            return self.stats()
+        self._reindexing = True
+        try:
+            texts = [it.text for it in self._items]
+            if texts:
+                vecs = self.embedder.embed(texts, is_query=False)
+                self._embs = [vecs[i] for i in range(len(texts))]
+                new_dim = int(vecs.shape[1])
+            else:
+                ed = getattr(self.embedder, "dim", None)
+                if ed is None and hasattr(self.embedder, "ensure_ready"):
+                    ed = self.embedder.ensure_ready()
+                new_dim = int(ed or 0)
+            self._embed_dim = new_dim if new_dim > 0 else None
+            self._embed_model = str(getattr(self.embedder, "model", "") or "")
+            return self.resize()
+        finally:
+            self._reindexing = False
 
     def _semantic_wave(self, emb: np.ndarray, *, sharp: bool = False, zero_mean: bool = False) -> np.ndarray:
         """Переводит единичный семантический вектор эмбеддера в фазовую волну кристалла.
@@ -417,15 +475,24 @@ class HolographicMemory:
         def wnorm(x):
             return x * (np.sqrt(float(self.n)) / max(float(np.linalg.norm(x)), 1e-9))
 
-        zero_e = np.zeros(self.embedder.dim, dtype=np.float32)
         neg_scale = min(1.0, 0.75 * float(len(pos)) / float(len(neg))) if (pos and neg) else 1.0
-        e = sum((self._embed_one(t, is_query=True) for t in pos), zero_e.copy())
-        e -= neg_scale * sum((self._embed_one(t, is_query=True) for t in neg), zero_e.copy())
+        pos_embs = [self._embed_one(t, is_query=True) for t in pos]
+        neg_embs = [self._embed_one(t, is_query=True) for t in neg]
+        sample_e = pos_embs[0] if pos_embs else (neg_embs[0] if neg_embs else None)
+        edim = int(sample_e.shape[-1]) if sample_e is not None else int(getattr(self.embedder, "dim", None) or self._embed_dim or 1)
+        e = np.zeros(edim, dtype=np.float32)
+        for v in pos_embs:
+            e += v
+        for v in neg_embs:
+            e -= neg_scale * v
         q_emb = gnorm(e).astype(np.float32)
 
         def comb(role_weight):
-            z = sum((self.encode(t, role_weight=role_weight, is_query=True) for t in pos), np.zeros(self.n, dtype=np.complex64))
-            z -= neg_scale * sum((self.encode(t, role_weight=role_weight, is_query=True) for t in neg), np.zeros(self.n, dtype=np.complex64))
+            z = np.zeros(self.n, dtype=np.complex64)
+            for t, v in zip(pos, pos_embs):
+                z += self.encode(t, role_weight=role_weight, is_query=True, emb=v)
+            for t, v in zip(neg, neg_embs):
+                z -= neg_scale * self.encode(t, role_weight=role_weight, is_query=True, emb=v)
             return wnorm(z).astype(np.complex64)
 
         q_sem, q_role = comb(0.25), comb(0.65)
@@ -1179,11 +1246,24 @@ class HolographicMemory:
         tmp.replace(target)
         return int(target.stat().st_size)
 
+    @staticmethod
+    def peek_meta(path: str | Path) -> dict[str, Any]:
+        """Быстро читает только `meta.json` из `.wmem` (размерность и модель эмбеддера без загрузки матриц)."""
+        try:
+            with zipfile.ZipFile(Path(path), "r") as zf:
+                return json.loads(zf.read("meta.json").decode("utf-8"))
+        except Exception:
+            return {}
+
     @classmethod
     def load(cls, path: str | Path, embedder: Any = None) -> "HolographicMemory":
         """Загружает `.wmem` файл и восстанавливает память и эпизоды с привязкой к `embedder`.
-        Поддерживает lazy-эмбеддер (dim=None): восстанавливает сохранённые матрицы и эмбеддинги
-        без обращения к серверу до первого реального запроса."""
+
+        Если файл сохранён другим эмбеддером (напр. 768d nomic vs встроенный 384d MiniLM),
+        мягко и автоматически переиндексирует все живые эпизоды под активный `embedder` без падения.
+        При `lazy=True` с ещё неизвестной моделью (`model=""`, `dim=None`) восстанавливает матрицы лениво
+        и при первом запросе автоматически проверит совпадение размерности/модели (`_ensure_embedder_aligned`).
+        """
         emb_obj = coerce_embedder(embedder)
         with zipfile.ZipFile(Path(path), "r") as zf:
             meta = json.loads(zf.read("meta.json").decode("utf-8"))
@@ -1200,13 +1280,19 @@ class HolographicMemory:
             inst._pressure = float(meta["pressure"])
             ld = lambda k: np.load(io.BytesIO(zf.read(f"{k}.npy")), allow_pickle=False).astype(np.float32)  # noqa: E731
             cur_dim = getattr(emb_obj, "dim", None)
-            cur_model = getattr(emb_obj, "model", "")
-            lazy_restore = "item_embs.npy" in zf.namelist() and cur_dim is None
+            cur_model = str(getattr(emb_obj, "model", "") or "")
+            saved_dim = int(meta.get("embed_dim", -1))
+            saved_model = str(meta.get("embed_model", "") or "")
+            has_embs = "item_embs.npy" in zf.namelist()
+            # Ленивое восстановление безопасно только если модель ещё не определена (`cur_model == ""`)
+            # либо точно совпадает с сохранённой в `.wmem` (у `LocalEmbedder(lazy=True)` модель уже известна!).
+            model_compatible = (not cur_model) or (not saved_model) or (saved_model == cur_model)
+            lazy_restore = has_embs and (cur_dim is None) and model_compatible
             same_emb = (
-                "item_embs.npy" in zf.namelist()
+                has_embs
                 and cur_dim is not None
-                and int(meta.get("embed_dim", -1)) == int(cur_dim)
-                and meta.get("embed_model") == (cur_model or "custom")
+                and saved_dim == int(cur_dim)
+                and (saved_model == (cur_model or "custom"))
             )
             if same_emb or lazy_restore:
                 inst.M_dir[:] = ld("M_dir_re") + 1j * ld("M_dir_im")
@@ -1215,9 +1301,14 @@ class HolographicMemory:
                 inst._assoc_tot = np.tensordot(inst._C, inst.M_assoc, axes=([0], [0])).astype(np.complex64)
                 saved_embs = ld("item_embs")
                 n_it = len(meta["items"])
+                if saved_dim > 0:
+                    inst._embed_dim = saved_dim
+                if saved_model:
+                    inst._embed_model = saved_model
                 if n_it > 0:
                     norms = np.maximum(np.linalg.norm(saved_embs, axis=1, keepdims=True), 1e-9)
                     E_n = (saved_embs / norms).astype(np.float32)
+                    inst._embed_dim = int(E_n.shape[1])
                     inst._build_rff(int(E_n.shape[1]))
                     # Batched RFF (10-20x faster load for large/xl profiles)
                     sem_batch = np.exp(1j * (E_n @ inst._rff_R + inst._rff_b[None, :])).astype(np.complex64)
@@ -1239,18 +1330,30 @@ class HolographicMemory:
                         inst._strengths.append(float(row["strength"]))
                 inst._rebuild_df()
             else:
-                # Другой эмбеддер или старый v0.1.x файл: мягко переиндексируем все тексты батчем
+                # Другой эмбеддер (напр. 768d nomic -> встроенный 384d MiniLM) или старый v0.1.x файл:
+                # 1) сохраняем однократную резервную копию исходного .wmem, чтобы не потерять старую голограмму;
+                # 2) мягко переиндексируем все живые записи батчем под активный эмбеддер.
+                src_p = Path(path)
+                if saved_dim > 0 and meta.get("items"):
+                    bak_p = src_p.with_name(f"{src_p.stem}.bak-{saved_dim}d{src_p.suffix}")
+                    if not bak_p.exists():
+                        try:
+                            bak_p.write_bytes(src_p.read_bytes())
+                        except Exception:
+                            pass
+                inst._reindexed_from = f"{saved_model or 'unknown'} ({saved_dim}d)"
                 rows = meta["items"]
                 if rows:
-                    vecs = emb_obj.embed([r["text"] for r in rows], is_query=False)
-                    for row, ev in zip(rows, vecs):
+                    for row in rows:
                         it = MemoryItem(
                             item_id=int(row["id"]), text=row["text"], role=row["role"],
                             salience=float(row["salience"]), hits=int(row["hits"]), meta=row.get("meta"),
                         )
                         inst._items.append(it)
-                        inst._embs.append(ev)
                         inst._strengths.append(float(row["strength"]))
-                    inst._rebuild_df()
-                    inst.resize()
+                    inst.reindex()
+                else:
+                    ed = getattr(emb_obj, "dim", None)
+                    inst._embed_dim = int(ed) if (ed is not None and int(ed) > 0) else None
+                    inst._embed_model = cur_model
         return inst

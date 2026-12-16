@@ -389,7 +389,51 @@ def _check_mcp_service(emb) -> None:
         assert srv is not None
         svc.flush()
         assert sp.exists() and sp.stat().st_size > 100
-    print("9) MCP service (2 tools: remember + recall, bridge, exclude, .wmem): PASS")
+
+        # Check seamless embedder dimension switch (e.g. 768d nomic -> lazy 384d MiniLM)
+        emb_hi = _make_offline_embedder(dim=768)
+        emb_hi.model = "mock-nomic-768"
+        sp_sw = Path(td) / "switch.wmem"
+        m_hi = HolographicMemory(embedder=emb_hi, size="small")
+        m_hi.add("payment gateway timeout fix: read_timeout=30s", salience=1.6, namespace="demo")
+        m_hi.add("auth service fails on DNS outage", salience=1.4, namespace="demo")
+        m_hi.link_cause("DNS outage on eu-north", 2)
+        m_hi.save(sp_sw)
+
+        class _LazyLowEmbedder:
+            def __init__(self):
+                self.model = "mock-minilm-384"
+                self.dim = None
+                self._inner = _make_offline_embedder(dim=384)
+            def embed(self, texts, *, is_query=False):
+                v = self._inner.embed(texts, is_query=is_query)
+                self.dim = int(v.shape[1])
+                return v
+
+        # 1) Load 768d .wmem with lazy 384d embedder -> auto-reindexes on load without crash
+        m_lo = HolographicMemory.load(sp_sw, embedder=_LazyLowEmbedder())
+        assert m_lo.stats()["embed_dim"] == 384 and len(m_lo._items) == 2
+        h_sw = m_lo.recall("payment gateway timeout fix", namespace="demo")
+        assert h_sw and "read_timeout=30s" in h_sw[0]["text"]
+        m_lo.add("checkout api returns 502", salience=1.2, namespace="demo")
+        assert len(m_lo._items) == 3
+
+        # 2) Even if an anonymous lazy embedder (model="") connects later with a different dim -> auto-aligns
+        class _AnonLazy384:
+            def __init__(self):
+                self.model = ""
+                self.dim = None
+                self._inner = _make_offline_embedder(dim=384)
+            def embed(self, texts, *, is_query=False):
+                v = self._inner.embed(texts, is_query=is_query)
+                self.dim = int(v.shape[1])
+                self.model = "late-minilm-384"
+                return v
+
+        m_anon = HolographicMemory.load(sp_sw, embedder=_AnonLazy384())
+        h_an = m_anon.recall("payment gateway timeout fix", namespace="demo")
+        assert h_an and "read_timeout=30s" in h_an[0]["text"] and m_anon.stats()["embed_dim"] == 384
+    print("9) MCP service (2 tools, bridge, exclude, .wmem + 768d->384d embedder switch): PASS")
 
 
 if __name__ == "__main__":
