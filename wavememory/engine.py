@@ -264,6 +264,7 @@ class HolographicMemory:
         self._waves: list[np.ndarray] = []
         self._role_waves: list[np.ndarray] = []
         self._embs: list[np.ndarray] = []
+        self._cause_embs: list[np.ndarray | None] = []
         self._strengths: list[float] = []
         self._tok_df: dict[str, int] = {}
         self._next_id = 1
@@ -673,8 +674,11 @@ class HolographicMemory:
             return False
         it = self._items[idx]
         self.remember_pair(cause_s, it.text, weight=float(weight))
-        zc = self.encode(cause_s, role_weight=0.65, is_query=False)
+        emb_c = self._embed_one(cause_s, is_query=False)
+        zc = self.encode(cause_s, role_weight=0.65, is_query=False, emb=emb_c)
         self._bond_write(self.M_dir, self._dir_tot, zc, self._waves[idx], weight=float(weight))
+        if idx < len(self._cause_embs):
+            self._cause_embs[idx] = emb_c
         if it.meta is None:
             it.meta = {}
         it.meta["cause"] = cause_s
@@ -816,6 +820,7 @@ class HolographicMemory:
         self._waves.append(z)
         self._role_waves.append(z_role_self)
         self._embs.append(emb)
+        self._cause_embs.append(None)
         self._strengths.append(init_strength)
         self._record_df(text)
         self._pressure += float(salience)
@@ -971,6 +976,7 @@ class HolographicMemory:
         self._waves = []
         self._role_waves = []
         self._embs = []
+        self._cause_embs = []
         by_id_new: dict[int, tuple[MemoryItem, np.ndarray, float]] = {}
         prev_by_ns: dict[str, tuple[MemoryItem, np.ndarray]] = {}
         for it, emb, st in zip(old_items, old_embs, old_strengths):
@@ -988,13 +994,16 @@ class HolographicMemory:
                     self._bond_write(self.M_dir, self._dir_tot, prev_ns[1], z, weight=0.6 * w)
             self._bond_write(self.M_assoc, self._assoc_tot, self._assoc_wave(it.text, emb), self._assoc_wave(it.text, emb), weight=w)
             cause_s = (it.meta or {}).get("cause")
+            emb_c: np.ndarray | None = None
             if cause_s:
                 self.remember_pair(str(cause_s), it.text, weight=max(1.0, w))
-                zc = self.encode(str(cause_s), role_weight=0.65, is_query=False)
+                emb_c = self._embed_one(str(cause_s), is_query=False)
+                zc = self.encode(str(cause_s), role_weight=0.65, is_query=False, emb=emb_c)
                 self._bond_write(self.M_dir, self._dir_tot, zc, z, weight=max(1.0, w))
             self._waves.append(z)
             self._role_waves.append(zr)
             self._embs.append(emb)
+            self._cause_embs.append(emb_c)
             by_id_new[it.item_id] = (it, z, w)
             prev_by_ns[ns] = (it, z)
         self._rebuild_df()
@@ -1015,7 +1024,8 @@ class HolographicMemory:
         reconsolidate_min_score: float = 0.28,
         abstain_ood: bool = False,
         abstain_z: float = OUT_OF_ORDINARY_Z,
-        abstain_min_score: float = 0.18,
+        abstain_min_score: float = 0.16,
+        abstain_min_emb: float = 0.36,
     ) -> list[dict[str, Any]]:
         """Волновое ассоциативное + направленное припоминание (с опциональной изоляцией по `namespace` / чату).
 
@@ -1090,9 +1100,32 @@ class HolographicMemory:
             sa_p = np.maximum(0.0, 0.55 * (E @ ea_p) + 0.45 * (np.real(W.conj() @ ya_p) / (self.n * yan) if yan > 1e-9 else 0.0))
             sb_p = np.maximum(0.0, 0.55 * (E @ eb_p) + 0.45 * (np.real(W.conj() @ yb_p) / (self.n * ybn) if ybn > 1e-9 else 0.0))
             sc_bridge = np.sqrt(sa_p * sb_p)
+        # Причинная семантика для записей с `meta["cause"]` (поддерживает свободные перефразировки симптомов)
+        # Порог 0.45 отсекает слабый фоновый косинус случайных запросов против чужих `cause`.
+        sc_cause_raw = np.zeros(len(self._items), dtype=np.float32)
+        if include_directed and not (positive or negative):
+            if len(self._cause_embs) < len(self._items):
+                self._cause_embs.extend([None] * (len(self._items) - len(self._cause_embs)))
+            c_idx: list[int] = []
+            c_vecs: list[np.ndarray] = []
+            for ci, it in enumerate(self._items):
+                c_txt = (it.meta or {}).get("cause")
+                if not c_txt:
+                    continue
+                ce = self._cause_embs[ci]
+                if ce is None:
+                    ce = self._embed_one(str(c_txt), is_query=False)
+                    self._cause_embs[ci] = ce
+                c_idx.append(ci)
+                c_vecs.append(ce)
+            if c_idx:
+                sc_cause_raw[c_idx] = np.maximum(0.0, np.stack(c_vecs, axis=0) @ q_emb)
+        sc_cause = np.where(sc_cause_raw >= 0.45, sc_cause_raw, 0.0).astype(np.float32)
+
         strength = np.asarray(self._strengths, dtype=np.float32)
         boost = np.minimum(1.35, 0.75 + 0.20 * np.log1p(np.maximum(strength, 0.0)))
-        score = (sc_direct + 0.35 * sc_assoc + 0.45 * sc_dir + 0.40 * sc_bridge) * boost
+        sc_dir_eff = np.maximum(sc_dir, 0.75 * sc_cause) if isinstance(sc_dir, np.ndarray) else (0.75 * sc_cause)
+        score = (sc_direct + 0.35 * sc_assoc + 0.45 * sc_dir_eff + 0.40 * sc_bridge) * boost
         if positive or negative:
             # композиция ищет остаток (аналогию d), а не сами термы запроса a/b/c
             qterms = {str(t).strip().lower() for t in (positive or []) + (negative or []) if t}
@@ -1128,7 +1161,20 @@ class HolographicMemory:
         if abstain_ood and not is_composed:
             if s1_all < float(abstain_min_score):
                 return []
-            if cand_scores.size >= 5 and z_pop < float(abstain_z) and s1_all < 0.35:
+            # Калиброванный OOD-пол: косинус лучшего кандидата (по тексту или по связанному `cause`),
+            # либо сильный направленный сигнал `M_dir` / точный лексический якорь (`sc_role`).
+            # Не режет «ровные, но по делу» запросы (где 2–3 факта умеренно релевантны и нет острого пика z_pop!).
+            top_emb = float(sc_emb[top_idx])
+            top_cause = float(sc_cause_raw[top_idx])
+            top_dir = float(sc_dir[top_idx]) if isinstance(sc_dir, np.ndarray) else 0.0
+            top_rol = float(sc_role[top_idx])
+            has_evidence = (
+                top_emb >= float(abstain_min_emb)
+                or top_cause >= 0.45
+                or top_dir >= 0.14
+                or top_rol >= 0.10
+            )
+            if not has_evidence:
                 return []
 
         exp_n = max(0, int(expand_neighbors))
@@ -1223,9 +1269,10 @@ class HolographicMemory:
         # Эпизодический буфер (аналог гиппокампа): для обычных содержательных фраз (`sal >= 0.85`)
         # спад мягкий (~0.58 за 8ч), чтобы однократный факт без слова «запомни» пережил 2–3 сна.
         buffer_base = float(np.clip(0.58 * (8.0 / max(1.0, float(hours))) ** 0.25, 0.35, 0.72))
-        kept_items, kept_waves, kept_roles, kept_embs, kept_str = [], [], [], [], []
+        kept_items, kept_waves, kept_roles, kept_embs, kept_cembs, kept_str = [], [], [], [], [], []
         pruned = 0
-        for it, zw, zr, emb, st in zip(self._items, self._waves, self._role_waves, self._embs, self._strengths):
+        cembs_pad = self._cause_embs if len(self._cause_embs) == len(self._items) else [None] * len(self._items)
+        for it, zw, zr, emb, cemb, st in zip(self._items, self._waves, self._role_waves, self._embs, cembs_pad, self._strengths):
             if it.salience <= 0.65 and it.hits <= 1:
                 base_ret = keep_fast
             elif it.salience >= 0.85:
@@ -1243,6 +1290,7 @@ class HolographicMemory:
             kept_waves.append(zw)
             kept_roles.append(zr)
             kept_embs.append(emb)
+            kept_cembs.append(cemb)
             kept_str.append(new_st)
         if len(kept_items) > self.max_items:
             idx_top = np.argsort(-np.asarray(kept_str))[: self.max_items]
@@ -1251,9 +1299,10 @@ class HolographicMemory:
             kept_waves = [kept_waves[i] for i in idx_top]
             kept_roles = [kept_roles[i] for i in idx_top]
             kept_embs = [kept_embs[i] for i in idx_top]
+            kept_cembs = [kept_cembs[i] for i in idx_top]
             kept_str = [kept_str[i] for i in idx_top]
-        self._items, self._waves, self._role_waves, self._embs, self._strengths = (
-            kept_items, kept_waves, kept_roles, kept_embs, kept_str
+        self._items, self._waves, self._role_waves, self._embs, self._cause_embs, self._strengths = (
+            kept_items, kept_waves, kept_roles, kept_embs, kept_cembs, kept_str
         )
         self._rebuild_df()
         self._sleep_cycles += 1
@@ -1396,6 +1445,7 @@ class HolographicMemory:
                         z_mix = (z_mix / np.maximum(np.abs(z_mix), 1e-12)).astype(np.complex64)
                         inst._items.append(it)
                         inst._embs.append(E_n[idx_r])
+                        inst._cause_embs.append(None)
                         inst._waves.append(z_mix)
                         inst._role_waves.append(z_lex_r)
                         inst._strengths.append(float(row["strength"]))
