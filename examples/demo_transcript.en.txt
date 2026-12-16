@@ -1,0 +1,79 @@
+================================================================
+ WaveMemory — a text demo, from the AI assistant's point of view.
+================================================================
+
+I'm an AI assistant working on a project across sessions.
+Normally I wake up with amnesia: a new chat and I remember neither
+decisions nor past bugs. But I have long-term memory — WaveMemory
+(local, no cloud, no API keys). Here's how I use it.
+
+
+── Scene 1. I record what I learned about the project ──────────
+Me: "Remember: Project dependencies are numpy, scipy, pillow only. No neural networks or heavy libraries."
+   → remember(...)  ⇒ stored, id=1
+
+Me: "Remember: The project is UI-first: there is no CLI, the core is a web studio, launched with python run.py."
+   → remember(...)  ⇒ stored, id=2
+
+
+── Scene 2. I record bug fixes — with a symptom → fix link ─────
+Me: "Remember this fix: Wavelet 5/3 gotcha: run the inverse lifting only at the 0..255 scale; divide by 255 at the very end. The +2 constant in (d_prev+d+2)//4 is scale-bound."
+   symptom (cause): "wavelet reconstruction gave ~10.9 dB despite an exact roundtrip"
+   → remember(text, cause=...)  ⇒ id=3, symptom→fix link created
+
+Me: "Remember this fix: Load fix: cap the worker pool at 8 and add a 30-second timeout per request."
+   symptom (cause): "CPU usage spikes to 100% every midnight"
+   → remember(text, cause=...)  ⇒ id=4, symptom→fix link created
+
+
+A week passes. New chat, I'm a blank slate again. But the memory remains.
+Watch what happens when I ask — and NOT in the words I recorded.
+
+
+── Scene 3. I describe the symptom in MY OWN words (paraphrase) 
+I ask: "the wavelet rebuild outputs garbage around ten decibels even though the forward and inverse transforms agree"
+   (the record said '~10.9 dB despite an exact roundtrip' — I don't recall those words)
+   → recall(query=...)
+   Memory: found=True, z=6.19, confidence=0.9005
+   Top-1 (id=3, score=0.496):
+      "Wavelet 5/3 gotcha: run the inverse lifting only at the 0..255 scale; divide by 255 at the very end. The +2 constant in (d_prev+d+2)//4 is scale-bound."
+
+
+── Scene 4. I ask in another language, freely paraphrased ──────
+I ask: "сервер загружен на 100% в полночь"
+   (the symptom was stored in English as 'CPU usage spikes to 100% every midnight'; I ask in Russian)
+   → recall(query=...)
+   Memory: found=True, z=5.17, confidence=0.8497
+   Top-1 (id=4, score=0.414):
+      "Load fix: cap the worker pool at 8 and add a 30-second timeout per request."
+
+
+── Scene 5. An ordinary working question ───────────────────────
+I ask: "which libraries am I allowed to add to the project"
+   → recall(query=...)
+   Memory: found=True, z=3.41, confidence=0.0426
+   Top-1 (id=1, score=0.273):
+      "Project dependencies are numpy, scipy, pillow only. No neural networks or heavy libraries."
+
+
+── Scene 6. I ask something that is NOT in memory (honest abstention) 
+I ask: "a recipe for red borscht with beets and sour cream"
+   (I never recorded anything about borscht — memory must not make things up)
+   → recall(query=...)
+   Memory: found=False — "I don't know, it's not in memory."
+           (confidence=0.0, memories=[])
+
+
+── Scene 7. Another empty question ─────────────────────────────
+I ask: "Tesla stock price today"
+   → recall(query=...)
+   Memory: found=False — "I don't know, it's not in memory."
+           (confidence=0.0, memories=[])
+
+================================================================
+
+ Bottom line: memory finds the fix by symptom (even in other words
+ and another language), answers working questions, and honestly says
+ 'I don't know' on what it doesn't have. Local, no cloud.
+
+================================================================
