@@ -1,0 +1,23 @@
+Independent verification run — 2026-12-16
+Command: python -m wavememory.bench --embed-url local
+Embedder: built-in sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2 (384d, ONNX, CPU)
+Result: ALL WAVEMEMORY CHECKS PASSED
+
+0) Init (medium, 4096x32, emb=MiniLM 384d): 30.4 ms | RAM=10.0 MB
+1) Directional (100 pairs): forward=20/20 (100%), reverse_false=0/20 (0%), 2-hop=36/40, bridge=20/20 | write=1330.0 ms, query=127.13 ms
+2) Role binding PASS: q1='cat chases fox in the garden' (1.4283 vs 1.368) | q2='fox chases cat in the garden' (1.4141 vs 1.29)
+3) Sleep + buffer + reconsolidation + deja vu PASS: kept=3/43, relearned_z=21.62, top1='Important: lighthouse launch code is northern amethyst 742' (score=0.3462)
+4) Resize + save/load PASS: RAM=10.0 MB, recalled='Important: project Aurora-9 deadline is Friday'
+5) Chat isolation (work / home + global) PASS: work=2 items (no leak), home=2 items (no leak)
+6) Document chunking + directed chain PASS: 4 chunks, fwd(c0->c1)=0.763, neighbors=3
+7) Proxy (/v1/models + SSE stream + client system + overflow): PASS (sent 13/40 msgs, Aurora-9 recalled)
+8) Visibility gate + fast_decode_step PASS: known=skipped_RAG, private=triggered (V: 0.295 -> 1.000)
+9) MCP service (2 tools, bridge, exclude, .wmem + 768d->384d embedder switch): PASS
+
+NOTE on README claims NOT produced by this bench:
+- "paraphrase 10/16 top-1, 13/16 top-3" and "AUROC 1.0 (15/15 + 5/5)" are cited in README
+  on nomic-embed-text-v2-moe but are NOT computed by bench.py. Do not publish them as
+  bench-verified. The bench DOES verify: directional 20/20 + 0/20 reverse, 2-hop 36/40,
+  bridge 20/20, sleep 40/40 noise pruned (kept 3/43), deja vu (z=21.62) + paraphrase recall,
+  role binding, namespace isolation, chunking, proxy, visibility gate, OOD abstention,
+  and seamless 768d->384d embedder switch.
