@@ -21,6 +21,18 @@ from .embedder import Embedder, coerce_embedder
 TWO_PI = 2.0 * np.pi
 LADDER = 5
 TAU_PTP_S = 60.0
+#: Бар «из ряда вон» (Hampel 1974; Leys et al. 2013): 2.0 / 0.67449 ≈ 2.9652 — точный закон из Baddle.
+OUT_OF_ORDINARY_Z = 2.9652
+
+
+def _stein(noise: float, power: float) -> float:
+    """Сжатие Джеймса–Стейна (James & Stein 1961): `max(0, 1 - noise/power)`.
+    Гасит фоновый шум голограммы на пустых/несвязанных темах без ручных порогов."""
+    if power <= 1e-12:
+        return 0.0
+    if noise <= 1e-12:
+        return 1.0
+    return max(0.0, 1.0 - float(noise) / float(power))
 
 #: Готовые профили размера памяти (не нужно знать внутренние n_units / k_bonds):
 #:   small  → ~2.5 МБ RAM, edge / Raspberry Pi (~1 000 пар)
@@ -271,6 +283,7 @@ class HolographicMemory:
         self._rff_R: np.ndarray | None = None
         self._null_probes: list[np.ndarray] = []
         self._bg_cache: tuple[float, float] | None = None
+        self._power_cache: tuple[float, float] | None = None
         edim = getattr(self.embedder, "dim", None)
         if edim is not None and int(edim) > 0:
             self._build_rff(int(edim))
@@ -292,6 +305,7 @@ class HolographicMemory:
             comb = 0.65 * zs + 0.35 * zl
             self._null_probes.append((comb / np.maximum(np.abs(comb), 1e-12)).astype(np.complex64))
         self._bg_cache = None
+        self._power_cache = None
 
     def _token_wave(self, token: str) -> np.ndarray:
         s = token.lower()
@@ -455,7 +469,7 @@ class HolographicMemory:
         if for_directed:
             z_sem = self._semantic_wave(vec, sharp=True)
             return (z_sem * z_lex).astype(np.complex64)
-        z_sem = self._semantic_wave(vec, sharp=False)
+        z_sem = self._semantic_wave(vec, sharp=False, zero_mean=True)
         alpha = self.semantic_weight * (1.0 - 0.35 * float(np.clip(role_weight, 0.0, 1.0)))
         comb = alpha * z_sem + (1.0 - alpha) * z_lex
         return (comb / np.maximum(np.abs(comb), 1e-12)).astype(np.complex64)
@@ -508,6 +522,19 @@ class HolographicMemory:
         tot += delta
         if stack is self.M_assoc:
             self._bg_cache = None
+        self._power_cache = None
+
+    def _null_powers(self) -> tuple[float, float]:
+        """Средняя мощность шумового отклика `M_assoc` и `M_dir` на 12 нуль-зондах (для сжатия Джеймса–Стейна)."""
+        if self._power_cache is not None:
+            return self._power_cache
+        if not self._null_probes:
+            return 0.0, 0.0
+        n_f = float(self.n)
+        ap = float(np.mean([float(np.linalg.norm(self._bond_read(self._assoc_tot, zp)) ** 2) / n_f for zp in self._null_probes]))
+        dp = float(np.mean([float(np.linalg.norm(self._bond_read(self._dir_tot, zp)) ** 2) / n_f for zp in self._null_probes]))
+        self._power_cache = (ap, dp)
+        return self._power_cache
 
     def _assoc_background(self) -> tuple[float, float]:
         """Оценка фонового отклика `M_assoc` (самодиагональ решётки + шум) по 12 согласованным нуль-зондам."""
@@ -977,7 +1004,7 @@ class HolographicMemory:
         self,
         query: str = "",
         top_k: int = 5,
-        min_score: float = 0.08,
+        min_score: float = 0.06,
         include_directed: bool = True,
         namespace: str | None = None,
         include_global: bool = True,
@@ -985,7 +1012,10 @@ class HolographicMemory:
         positive: list[str] | None = None,
         negative: list[str] | None = None,
         reconsolidate: bool = True,
-        reconsolidate_min_score: float = 0.35,
+        reconsolidate_min_score: float = 0.28,
+        abstain_ood: bool = False,
+        abstain_z: float = OUT_OF_ORDINARY_Z,
+        abstain_min_score: float = 0.18,
     ) -> list[dict[str, Any]]:
         """Волновое ассоциативное + направленное припоминание (с опциональной изоляцией по `namespace` / чату).
 
@@ -1009,26 +1039,39 @@ class HolographicMemory:
         W = np.stack(self._waves, axis=0)
         WR = np.stack(self._role_waves, axis=0)
         E = np.stack(self._embs, axis=0)
-        sc_wave = 0.55 * (np.real(W.conj() @ q_sem) / self.n) + 0.45 * (np.real(W.conj() @ q_role) / self.n)
+        sc_wave = np.maximum(0.0, 0.55 * (np.real(W.conj() @ q_sem) / self.n) + 0.45 * (np.real(W.conj() @ q_role) / self.n))
         sc_emb = np.maximum(0.0, E @ q_emb)
         sc_role = np.maximum(0.0, np.real(WR.conj() @ q_lex_role) / self.n)
-        # Единая гибридная оценка: семантика (перефразировки) + 10D волна + ролевой порядок `Φ^pos`
+        # Единая гибридная оценка: семантика (перефразировки) + центрированная 10D волна + ролевой порядок `Φ^pos`
         sc_direct = 0.40 * sc_wave + 0.35 * sc_emb + 0.25 * sc_role
-        y_a = self._bond_read(self._assoc_tot, q_sem)
-        ya_n = float(np.linalg.norm(y_a))
-        sc_assoc = (np.real(W.conj() @ y_a) / (self.n * max(ya_n / np.sqrt(self.n), 1e-9))) if ya_n > 1e-9 else 0.0
+
+        ass_null, dir_null = self._null_powers()
+        q_ass = q_sem if (positive or negative) else self._assoc_wave(query, q_emb)
+        y_a = self._bond_read(self._assoc_tot, q_ass)
+        pa = float(np.linalg.norm(y_a) ** 2) / float(self.n)
+        # При малом числе записей (`< 4`) нуль-зондов для оценки фона ещё недостаточно — мягкий пол max(sqrt(p), 1.0)
+        # предотвращает искусственное раздувание слабого шума при 1–3 записях.
+        st_a = _stein(ass_null, pa) if len(self._items) >= 4 else min(1.0, float(np.sqrt(pa)))
+        sc_assoc = (
+            st_a * np.maximum(0.0, np.real(W.conj() @ y_a) / (self.n * max(float(np.sqrt(pa)), 1e-9)))
+            if pa > 1e-12
+            else 0.0
+        )
         sc_dir = 0.0
         if include_directed:
             y_d = self._bond_read(self._dir_tot, q_role)
-            yd_n = float(np.linalg.norm(y_d))
-            if yd_n > 1e-9:
-                sc_d1 = np.maximum(0.0, np.real(W.conj() @ y_d) / (self.n * max(yd_n / np.sqrt(self.n), 1e-9)))
+            pd = float(np.linalg.norm(y_d) ** 2) / float(self.n)
+            st_d = _stein(dir_null, pd) if len(self._items) >= 4 else min(1.0, float(np.sqrt(pd)))
+            if pd > 1e-12 and st_d > 1e-6:
+                yd_n = float(np.sqrt(pd * float(self.n)))
+                sc_d1 = st_d * np.maximum(0.0, np.real(W.conj() @ y_d) / (self.n * max(float(np.sqrt(pd)), 1e-9)))
                 # Автоматическая 2-шаговая волновая транзитивность (эмерджентно: подсвечивает следствия через 1 звено!)
                 y_d2 = self._bond_read(self._dir_tot, (y_d * (np.sqrt(float(self.n)) / yd_n)).astype(np.complex64))
-                yd2_n = float(np.linalg.norm(y_d2))
+                pd2 = float(np.linalg.norm(y_d2) ** 2) / float(self.n)
+                st_d2 = _stein(dir_null, pd2) if len(self._items) >= 4 else min(1.0, float(np.sqrt(pd2)))
                 sc_d2 = (
-                    np.maximum(0.0, np.real(W.conj() @ y_d2) / (self.n * max(yd2_n / np.sqrt(self.n), 1e-9)))
-                    if yd2_n > 1e-9
+                    st_d2 * np.maximum(0.0, np.real(W.conj() @ y_d2) / (self.n * max(float(np.sqrt(pd2)), 1e-9)))
+                    if pd2 > 1e-12 and st_d2 > 1e-6
                     else 0.0
                 )
                 sc_dir = sc_d1 + 0.45 * sc_d2
@@ -1049,7 +1092,7 @@ class HolographicMemory:
             sc_bridge = np.sqrt(sa_p * sb_p)
         strength = np.asarray(self._strengths, dtype=np.float32)
         boost = np.minimum(1.35, 0.75 + 0.20 * np.log1p(np.maximum(strength, 0.0)))
-        score = (sc_direct + 0.35 * np.maximum(0.0, sc_assoc) + 0.38 * sc_dir + 0.40 * sc_bridge) * boost
+        score = (sc_direct + 0.35 * sc_assoc + 0.45 * sc_dir + 0.40 * sc_bridge) * boost
         if positive or negative:
             # композиция ищет остаток (аналогию d), а не сами термы запроса a/b/c
             qterms = {str(t).strip().lower() for t in (positive or []) + (negative or []) if t}
@@ -1059,17 +1102,37 @@ class HolographicMemory:
             allowed = {str(namespace)} | ({"global"} if include_global else set())
             mask = np.asarray([(it.meta or {}).get("ns", "default") in allowed for it in self._items], dtype=bool)
             score = np.where(mask, score, -1.0)
+
+        # Статистика по всей доступной популяции кандидатов (бар «из ряда вон» Hampel + честная видность)
+        cand_scores = score[score >= 0.0]
+        if cand_scores.size == 0:
+            return []
         order = np.argsort(-score)[: int(top_k)]
-        valid_scores = [float(score[i]) for i in order.tolist() if float(score[i]) >= float(min_score)]
-        if len(valid_scores) >= 2 and valid_scores[0] > 1e-9:
-            top_vis = (valid_scores[0] - max(0.0, valid_scores[1])) / valid_scores[0]
-        elif len(valid_scores) == 1:
-            top_vis = 1.0
+        top_idx = int(order[0])
+        s1_all = float(score[top_idx])
+        if cand_scores.size >= 2:
+            top2_vals = np.partition(cand_scores, -2)[-2:]
+            s2_all = float(min(top2_vals[0], top2_vals[1]))
+            top_vis = (s1_all - max(0.0, s2_all)) / s1_all if s1_all > 1e-9 else 0.0
         else:
-            top_vis = 0.0
+            top_vis = min(1.0, max(0.0, s1_all / 0.35)) if s1_all > 1e-9 else 0.0
+
+        if cand_scores.size >= 5:
+            med_s = float(np.median(cand_scores))
+            mad_s = max(float(np.median(np.abs(cand_scores - med_s))) * 1.4826, 0.015)
+            z_pop = (s1_all - med_s) / mad_s
+        else:
+            z_pop = s1_all / 0.08
+
+        is_composed = bool(positive or negative)
+        if abstain_ood and not is_composed:
+            if s1_all < float(abstain_min_score):
+                return []
+            if cand_scores.size >= 5 and z_pop < float(abstain_z) and s1_all < 0.35:
+                return []
+
         exp_n = max(0, int(expand_neighbors))
         out = []
-        is_composed = bool(positive or negative)
         for rank, idx in enumerate(order.tolist()):
             s_val = float(score[idx])
             if s_val < float(min_score):
@@ -1081,7 +1144,8 @@ class HolographicMemory:
                 and reconsolidate
                 and not is_composed
                 and s_val >= float(reconsolidate_min_score)
-                and (top_vis >= 0.08 or len(valid_scores) == 1)
+                and (top_vis >= 0.08 or cand_scores.size == 1)
+                and (cand_scores.size < 5 or z_pop >= float(abstain_z))
             ):
                 it.hits += 1
                 self._strengths[idx] = min(5.0, float(self._strengths[idx]) + 0.35)
@@ -1094,6 +1158,9 @@ class HolographicMemory:
                 "namespace": (it.meta or {}).get("ns", "default"),
                 "meta": it.meta,
             }
+            if rank == 0:
+                row["z_score"] = round(float(z_pop), 2)
+                row["visibility"] = round(float(top_vis), 4)
             if exp_n > 0 and (it.meta or {}).get("doc_id"):
                 chain = self.get_neighbors(it.item_id, before=exp_n, after=exp_n)
                 row["neighbors"] = chain
@@ -1150,6 +1217,7 @@ class HolographicMemory:
         self._dir_tot = np.tensordot(self._C, self.M_dir, axes=([0], [0])).astype(np.complex64)
         self._assoc_tot = np.tensordot(self._C, self.M_assoc, axes=([0], [0])).astype(np.complex64)
         self._bg_cache = None
+        self._power_cache = None
 
         keep_fast = float(np.clip(phi[0, 0] + phi[1, 0], 0.05, 0.55))
         # Эпизодический буфер (аналог гиппокампа): для обычных содержательных фраз (`sal >= 0.85`)
@@ -1310,9 +1378,12 @@ class HolographicMemory:
                     E_n = (saved_embs / norms).astype(np.float32)
                     inst._embed_dim = int(E_n.shape[1])
                     inst._build_rff(int(E_n.shape[1]))
-                    # Batched RFF (10-20x faster load for large/xl profiles)
-                    sem_batch = np.exp(1j * (E_n @ inst._rff_R + inst._rff_b[None, :])).astype(np.complex64)
-                    sw = inst.semantic_weight
+                    # Batched zero-mean RFF (matches encode() and eliminates DC floor)
+                    sem_raw = np.exp(1j * (E_n @ inst._rff_R + inst._rff_b[None, :])).astype(np.complex64)
+                    sem_zm = sem_raw - inst._rff_dc[None, :]
+                    sem_norms = np.maximum(np.linalg.norm(sem_zm, axis=1, keepdims=True), 1e-9)
+                    sem_batch = (sem_zm * (np.sqrt(float(inst.n)) / sem_norms)).astype(np.complex64)
+                    sw = inst.semantic_weight * (1.0 - 0.35 * 0.55)
                     lw = 1.0 - sw
                     for idx_r, row in enumerate(meta["items"]):
                         it = MemoryItem(
@@ -1320,7 +1391,7 @@ class HolographicMemory:
                             salience=float(row["salience"]), hits=int(row["hits"]), meta=row.get("meta"),
                         )
                         z_lex_r = inst._lexical_wave(it.text, role_weight=0.75)
-                        z_lex_s = inst._lexical_wave(it.text, role_weight=0.25)
+                        z_lex_s = inst._lexical_wave(it.text, role_weight=0.55)
                         z_mix = (sw * sem_batch[idx_r] + lw * z_lex_s).astype(np.complex64)
                         z_mix = (z_mix / np.maximum(np.abs(z_mix), 1e-12)).astype(np.complex64)
                         inst._items.append(it)

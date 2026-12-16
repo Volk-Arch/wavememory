@@ -221,15 +221,24 @@ class WaveMemoryService:
                 mode = "composed"
             else:
                 if not q and not b_terms:
-                    return {"mode": "empty", "confidence": 0.0, "memories": []}
+                    return {"mode": "empty", "found": False, "confidence": 0.0, "memories": []}
                 hits = self.memory.recall(
-                    q or b_terms[0], top_k=k, namespace=ns, include_global=True, expand_neighbors=exp_n,
+                    q or b_terms[0], top_k=k, namespace=ns, include_global=True,
+                    expand_neighbors=exp_n, abstain_ood=True,
                 )
                 mode = "recall"
 
-            s1 = float(hits[0]["score"]) if hits else 0.0
-            s2 = float(hits[1]["score"]) if len(hits) > 1 else 0.0
-            visibility = round((s1 - s2) / s1, 4) if s1 > 1e-9 else 0.0
+            if hits:
+                s1 = float(hits[0]["score"])
+                if "visibility" in hits[0]:
+                    visibility = round(float(hits[0]["visibility"]), 4)
+                else:
+                    s2 = float(hits[1]["score"]) if len(hits) > 1 else 0.0
+                    visibility = round((s1 - s2) / s1, 4) if (s1 > 1e-9 and len(hits) > 1) else round(min(1.0, s1 / 0.35), 4)
+                z_pop = hits[0].get("z_score")
+            else:
+                visibility = 0.0
+                z_pop = None
             fam = self.memory.familiarity(q or (b_terms[0] if b_terms else "")) if (q or b_terms) else None
             clean_hits = []
             for h in hits:
@@ -248,9 +257,12 @@ class WaveMemoryService:
         out: dict[str, Any] = {
             "mode": mode,
             "namespace": ns,
+            "found": bool(clean_hits),
             "confidence": visibility,
             "memories": clean_hits,
         }
+        if z_pop is not None:
+            out["z_score"] = z_pop
         if fam is not None:
             out["familiarity_z"] = fam["z_score"]
             out["deja_vu"] = fam["deja_vu"]

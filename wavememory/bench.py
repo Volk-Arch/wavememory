@@ -385,6 +385,14 @@ def _check_mcp_service(emb) -> None:
         assert cm["mode"] == "composed" and cm["memories"]
         assert "payment service timeout fix" in cm["memories"][0]["text"]
 
+        # Check honest OOD abstention: unrelated topics ("borscht / Kubernetes") return found=False & []
+        svc.remember("golden-stream uses numpy, scipy and pillow without ffmpeg")
+        svc.remember("web studio starts with python run.py on port 8780")
+        ood = svc.recall(query="red borscht soup recipe with beetroot and sour cream", top_k=3)
+        assert not ood["found"] and ood["memories"] == [] and ood["confidence"] == 0.0
+        in_hit = svc.recall(query="python run.py port 8780", top_k=3)
+        assert in_hit["found"] and in_hit["memories"] and "8780" in in_hit["memories"][0]["text"]
+
         srv = create_mcp_server(svc)
         assert srv is not None
         svc.flush()
