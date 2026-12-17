@@ -1226,7 +1226,7 @@ class HolographicMemory:
         return out
 
     def _attend_axis_weights(self, q_wave: np.ndarray, axis_en: dict[str, float]) -> np.ndarray:
-        """Эмерджентные веса 4 осей внимания из 5-го ��ровня (`_att_theta` + волновой гейт `_att_gate @ q`)."""
+        """Эмерджентные веса 4 осей внимания из 5-го уровня (`_att_theta` + волновой гейт `_att_gate @ q`)."""
         axes = self._att_axes
         gate_raw = np.real(self._att_gate.conj() @ q_wave) / float(self.n)
         en = np.asarray([1.0 if axis_en.get(ax, 0.0) > 1e-6 else 0.0 for ax in axes], dtype=np.float32)
@@ -1479,6 +1479,14 @@ class HolographicMemory:
         else:
             r_eff = float(reward)
 
+        if float(axis_credit.max()) <= 1e-5 and reward == 0.0:
+            return {
+                "updated": False, "rpe": 0.0, "sharpness": round(self._att_sharp, 3),
+                "meta_plasticity": round(float(self._meta_plasticity), 3),
+                "axis_weights": {ax: round(float(w_ax[i]), 4) for i, ax in enumerate(axes)},
+                "updates": self._att_updates,
+            }
+
         rpe = float(r_eff - self._att_r_base)
         self._att_r_base = 0.85 * self._att_r_base + 0.15 * r_eff
         self._meta_plasticity = float(np.clip(0.80 * self._meta_plasticity + 0.20 * (1.0 + min(1.5, abs(rpe))), 0.5, 2.5))
@@ -1497,12 +1505,16 @@ class HolographicMemory:
                 if abs(d_i) > 1e-4:
                     self._att_gate[i] = (0.992 * self._att_gate[i] + (float(gate_lr) * self._meta_plasticity * d_i) * q_u).astype(np.complex64)
         else:
-            centered = w_ax - float(w_ax.mean())
+            active_mask = np.asarray([1.0 if float(last["ax_en"].get(ax, 0.0)) > 1e-6 else 0.0 for ax in axes], dtype=np.float32)
+            n_act = max(1.0, float(active_mask.sum()))
+            mean_act = float((w_ax * active_mask).sum()) / n_act
+            centered = (w_ax - mean_act) * active_mask
             self._att_theta = np.clip(self._att_theta + eff_lr * rpe * centered, -4.0, 4.0).astype(np.float32)
             for i in range(len(axes)):
                 self._att_gate[i] = (0.995 * self._att_gate[i] + (float(gate_lr) * rpe * float(centered[i])) * q_u).astype(np.complex64)
 
-        self._att_sharp = float(np.clip(self._att_sharp + 0.08 * rpe, 1.5, 5.0))
+        # Гомеостаз остроты к базовой 3.0 + шаг от RPE (исключает монотонный дрейф к клипу 5.0)
+        self._att_sharp = float(np.clip(3.0 + 0.96 * (self._att_sharp - 3.0) + 0.08 * rpe, 1.5, 5.0))
         self._att_updates += 1
         cur_w = self._attend_axis_weights(q_wave, last["ax_en"])
         return {
