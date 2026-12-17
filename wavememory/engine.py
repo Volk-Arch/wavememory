@@ -1214,6 +1214,146 @@ class HolographicMemory:
             out.append(row)
         return out
 
+    def attend(
+        self,
+        query: str,
+        *,
+        mode: str = "both",
+        sharpness: float = 3.0,
+        namespace: str | None = None,
+        top_k: int = 8,
+        abstain_min_emb: float = 0.36,
+    ) -> dict[str, Any]:
+        """Кристалл-нативное взвешенное внимание без softmax (Wave-LCA Attention).
+
+        В отличие от стандартного `recall()` (который возвращает список хитов) и стандартного
+        `softmax(Q K^T)` (который всегда нормирует на 1 без отказа и симметричен), `attend()`
+        объединяет 4 свойства в одном операторе:
+          1. Две оси: `mode="content"` (семантика + `M_assoc`), `mode="causal"` (направленный
+             порядок `M_dir` A → B ≠ B → A), или `mode="both"` (обе оси).
+          2. Степенная конкуренция над фоновым баром `ReLU(s - bg)^p` без `exp()` и без температуры `T`.
+          3. Нормированное взвешенное смешивание (`Σ w_i = 1`) — возвращает как веса `weights`,
+             так и готовую смешанную волну `wave` + смешанный эмбеддинг `embedding` для следующего шага.
+          4. Честный отказ (`abstain=True`, нулевой вектор), если нет свидетельств в памяти.
+        """
+        zero_w = np.zeros(self.n, dtype=np.complex64)
+        if not self._items:
+            return {"abstain": True, "visibility": 0.0, "weights": [], "items": [], "wave": zero_w, "embedding": None}
+
+        q_emb = self._embed_one(query, is_query=True)
+        q_sem = self._semantic_wave(q_emb, zero_mean=True)
+        q_role = self._lexical_wave(query, role_weight=0.55)
+        q_wave = 0.55 * q_sem + 0.45 * q_role
+        qn = float(np.linalg.norm(q_wave))
+        if qn > 1e-9:
+            q_wave = q_wave * (float(np.sqrt(self.n)) / qn)
+
+        W = np.stack(self._waves, axis=0)
+        E = np.stack(self._embs, axis=0)
+        ns_mask = self._ns_mask(namespace)
+        if not bool(ns_mask.any()):
+            return {"abstain": True, "visibility": 0.0, "weights": [], "items": [], "wave": zero_w, "embedding": None}
+
+        sc_emb = np.maximum(0.0, E @ q_emb)
+        sc_wav = np.maximum(0.0, np.real(W.conj() @ q_wave) / self.n)
+        sc_dir = np.zeros(len(self._items), dtype=np.float32)
+        sc_ass = np.zeros(len(self._items), dtype=np.float32)
+        p_nd, p_na = self._null_powers()
+
+        if mode in ("causal", "both"):
+            # Читаем оба базиса: направленный фазовый (link_cause / remember_pair) и волновой (link_prev)
+            qd_dir = self.encode(query, role_weight=0.55, is_query=True, emb=q_emb, for_directed=True)
+            yd1 = self._bond_read(self._dir_tot, qd_dir)
+            yd1_p = float(np.vdot(yd1, yd1).real) / self.n
+            gd1 = _stein(p_nd, yd1_p)
+            sc_d1 = gd1 * np.maximum(0.0, np.real(W.conj() @ yd1) / (self.n * float(np.sqrt(yd1_p)))) if (gd1 > 0.0 and yd1_p > 1e-12) else np.zeros(len(self._items), dtype=np.float32)
+            yd2 = self._bond_read(self._dir_tot, q_wave)
+            yd2_p = float(np.vdot(yd2, yd2).real) / self.n
+            gd2 = _stein(p_nd, yd2_p)
+            sc_d2 = gd2 * np.maximum(0.0, np.real(W.conj() @ yd2) / (self.n * float(np.sqrt(yd2_p)))) if (gd2 > 0.0 and yd2_p > 1e-12) else np.zeros(len(self._items), dtype=np.float32)
+            sc_dir = np.maximum(sc_d1, sc_d2)
+
+        if mode in ("content", "both"):
+            qa = self._assoc_wave(query, q_emb)
+            ya = self._bond_read(self._assoc_tot, qa)
+            ya_p = float(np.vdot(ya, ya).real) / self.n
+            ga = _stein(p_na, ya_p)
+            if ga > 0.0 and ya_p > 1e-12:
+                sc_ass = ga * np.maximum(0.0, np.real(W.conj() @ ya) / (self.n * float(np.sqrt(ya_p))))
+
+        if mode == "causal":
+            raw = sc_dir
+        elif mode == "content":
+            raw = 0.50 * sc_emb + 0.30 * sc_wav + 0.20 * sc_ass
+        else:
+            raw = 0.40 * sc_emb + 0.25 * sc_wav + 0.25 * sc_dir + 0.10 * sc_ass
+
+        raw = np.where(ns_mask, raw, -1.0)
+        valid_idx = np.flatnonzero(ns_mask)
+        cand = raw[valid_idx]
+        best_loc = int(np.argmax(cand))
+        best_i = int(valid_idx[best_loc])
+        s1 = float(cand[best_loc])
+        s2 = float(np.partition(cand, -2)[-2]) if cand.size >= 2 else 0.0
+        vis = (s1 - max(0.0, s2)) / s1 if s1 > 1e-9 else 0.0
+
+        has_ev = (
+            (mode == "causal" and float(sc_dir[best_i]) >= 0.12)
+            or (mode != "causal" and (float(sc_emb[best_i]) >= float(abstain_min_emb) or float(sc_dir[best_i]) >= 0.14))
+        )
+        if not has_ev or s1 <= 0.05:
+            return {"abstain": True, "visibility": 0.0, "weights": [], "items": [], "wave": zero_w, "embedding": None}
+
+        # Фоновый бар + степенное заострение (без softmax/exp!)
+        if cand.size >= 4:
+            med = float(np.median(cand))
+            mad = float(np.median(np.abs(cand - med))) * 1.4826
+            bar = max(med + 0.5 * mad, 0.05)
+        else:
+            bar = 0.05
+        excess = np.maximum(0.0, cand - bar)
+        if float(excess.max()) <= 1e-9:
+            excess = np.maximum(0.0, cand - max(0.0, s2 * 0.5))
+        w_raw = np.power(excess, max(1.0, float(sharpness)))
+        w_sum = float(w_raw.sum())
+        if w_sum <= 1e-12:
+            return {"abstain": True, "visibility": 0.0, "weights": [], "items": [], "wave": zero_w, "embedding": None}
+        w_norm = w_raw / w_sum
+
+        mix_wave = (w_norm.astype(np.complex64)[:, None] * W[valid_idx]).sum(axis=0)
+        mwn = float(np.linalg.norm(mix_wave))
+        if mwn > 1e-9:
+            mix_wave = mix_wave * (float(np.sqrt(self.n)) / mwn)
+        mix_emb = (w_norm.astype(np.float32)[:, None] * E[valid_idx]).sum(axis=0)
+        men = float(np.linalg.norm(mix_emb))
+        if men > 1e-9:
+            mix_emb = mix_emb / men
+
+        order = np.argsort(-w_norm)[:max(1, int(top_k))]
+        items_out = []
+        weights_out = []
+        for loc in order.tolist():
+            wv = float(w_norm[loc])
+            if wv < 1e-4:
+                continue
+            ii = int(valid_idx[loc])
+            it = self._items[ii]
+            weights_out.append((it.item_id, round(wv, 4)))
+            items_out.append({
+                "id": it.item_id,
+                "text": it.text,
+                "weight": round(wv, 4),
+                "raw_score": round(float(cand[loc]), 4),
+            })
+        return {
+            "abstain": False,
+            "visibility": round(float(vis), 4),
+            "weights": weights_out,
+            "items": items_out,
+            "wave": mix_wave,
+            "embedding": mix_emb,
+        }
+
     def familiarity(self, text: str) -> dict[str, Any]:
         """Прямое O(1)-чтение силы следа из всех 5 уровней голограммы `M_assoc` (работает даже без каталога `_items`).
 

@@ -393,6 +393,16 @@ def _check_mcp_service(emb) -> None:
         in_hit = svc.recall(query="python run.py port 8780", top_k=3)
         assert in_hit["found"] and in_hit["memories"] and "8780" in in_hit["memories"][0]["text"]
 
+        # Check softmax-free Wave-LCA attend() (weighted mixing + causal mode + OOD abstain)
+        att_ok = mem.attend("python run.py port 8780", mode="content", namespace="demo_repo")
+        assert not att_ok["abstain"] and att_ok["items"] and "8780" in att_ok["items"][0]["text"]
+        assert abs(sum(w for _, w in att_ok["weights"]) - 1.0) < 0.05
+        att_causal = mem.attend("DNS outage on eu-north", mode="causal", namespace="demo_repo")
+        assert not att_causal["abstain"] and att_causal["items"]
+        assert "auth service fails" in att_causal["items"][0]["text"]
+        att_ood = mem.attend("red borscht soup recipe with beetroot", mode="both", namespace="demo_repo")
+        assert att_ood["abstain"] and att_ood["items"] == []
+
         srv = create_mcp_server(svc)
         assert srv is not None
         svc.flush()
