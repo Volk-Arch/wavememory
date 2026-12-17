@@ -275,6 +275,17 @@ class HolographicMemory:
         self._embed_model: str = str(getattr(self.embedder, "model", "") or "")
         self._reindexing: bool = False
         self._reindexed_from: str | None = None
+        # 5-й уровень обучения (мета-внимание + мета-пластичность без backprop):
+        # 4 оси внимания (`content` emb+wave, `assoc` M_assoc, `causal` M_dir 1-hop, `causal2` M_dir² 2-hop),
+        # волновой контекстный гейт `_att_gate (4, n)`, острота `_att_sharp` и мета-пластичность от |RPE|.
+        self._att_axes = ("content", "assoc", "causal", "causal2")
+        self._att_theta = np.zeros(len(self._att_axes), dtype=np.float32)
+        self._att_sharp: float = 3.0
+        self._att_gate = np.zeros((len(self._att_axes), self.n), dtype=np.complex64)
+        self._att_r_base: float = 0.0
+        self._meta_plasticity: float = 1.0
+        self._att_updates: int = 0
+        self._att_last: dict[str, Any] | None = None
 
     def _init_projections(self) -> None:
         rng = np.random.default_rng((self.seed * 2654435761 ^ 0x51A7F3) & 0xFFFFFFFF)
@@ -1214,31 +1225,37 @@ class HolographicMemory:
             out.append(row)
         return out
 
+    def _attend_axis_weights(self, q_wave: np.ndarray, axis_en: dict[str, float]) -> np.ndarray:
+        """Эмерджентные веса 4 осей внимания из 5-го ��ровня (`_att_theta` + волновой гейт `_att_gate @ q`)."""
+        axes = self._att_axes
+        gate_raw = np.real(self._att_gate.conj() @ q_wave) / float(self.n)
+        en = np.asarray([1.0 if axis_en.get(ax, 0.0) > 1e-6 else 0.0 for ax in axes], dtype=np.float32)
+        logits = self._att_theta.astype(np.float32) + 6.0 * gate_raw.astype(np.float32)
+        w = np.exp(np.clip(logits - float(logits.max()), -8.0, 0.0)) * en
+        s = float(w.sum())
+        return (w / s).astype(np.float32) if s > 1e-9 else np.full(len(axes), 1.0 / len(axes), dtype=np.float32)
+
     def attend(
         self,
         query: str,
         *,
-        mode: str = "both",
-        sharpness: float = 3.0,
+        mode: str = "auto",
+        sharpness: float | None = None,
         namespace: str | None = None,
         top_k: int = 8,
         abstain_min_emb: float = 0.36,
     ) -> dict[str, Any]:
-        """Кристалл-нативное взвешенное внимание без softmax (Wave-LCA Attention).
+        """Кристалл-нативное взвешенное внимание без softmax + 5-й уровень обучения (`mode="auto"`).
 
-        В отличие от стандартного `recall()` (который возвращает список хитов) и стандартного
-        `softmax(Q K^T)` (который всегда нормирует на 1 без отказа и симметричен), `attend()`
-        объединяет 4 свойства в одном операторе:
-          1. Две оси: `mode="content"` (семантика + `M_assoc`), `mode="causal"` (направленный
-             порядок `M_dir` A → B ≠ B → A), или `mode="both"` (обе оси).
-          2. Степенная конкуренция над фоновым баром `ReLU(s - bg)^p` без `exp()` и без температуры `T`.
-          3. Нормированное взвешенное смешивание (`Σ w_i = 1`) — возвращает как веса `weights`,
-             так и готовую смешанную волну `wave` + смешанный эмбеддинг `embedding` для следующего шага.
-          4. Честный отказ (`abstain=True`, нулевой вектор), если нет свидетельств в памяти.
+        При `mode="auto"` сам смешивает 4 оси (`content`, `assoc`, `causal`, `causal2`) обучаемыми
+        весами 5-го уровня (`_att_theta` + волновой контекстный гейт `_att_gate @ q_wave`), обучаемыми
+        через `attend_feedback(...)` без backprop. Также поддерживает `"content"`, `"causal"`, `"causal2"`, `"both"`.
         """
         zero_w = np.zeros(self.n, dtype=np.complex64)
+        empty = {"abstain": True, "visibility": 0.0, "weights": [], "items": [], "wave": zero_w,
+                 "embedding": None, "axis_weights": {}, "meta_plasticity": round(float(self._meta_plasticity), 3)}
         if not self._items:
-            return {"abstain": True, "visibility": 0.0, "weights": [], "items": [], "wave": zero_w, "embedding": None}
+            return empty
 
         q_emb = self._embed_one(query, is_query=True)
         q_sem = self._semantic_wave(q_emb, zero_mean=True)
@@ -1250,43 +1267,116 @@ class HolographicMemory:
 
         W = np.stack(self._waves, axis=0)
         E = np.stack(self._embs, axis=0)
-        ns_mask = self._ns_mask(namespace)
+        if namespace is not None:
+            allowed = {str(namespace), "global"}
+            ns_mask = np.asarray([(it.meta or {}).get("ns", "default") in allowed for it in self._items], dtype=bool)
+        else:
+            ns_mask = np.ones(len(self._items), dtype=bool)
         if not bool(ns_mask.any()):
-            return {"abstain": True, "visibility": 0.0, "weights": [], "items": [], "wave": zero_w, "embedding": None}
+            return empty
 
         sc_emb = np.maximum(0.0, E @ q_emb)
         sc_wav = np.maximum(0.0, np.real(W.conj() @ q_wave) / self.n)
+        sc_content = (0.60 * sc_emb + 0.40 * sc_wav).astype(np.float32)
         sc_dir = np.zeros(len(self._items), dtype=np.float32)
+        sc_dir2 = np.zeros(len(self._items), dtype=np.float32)
         sc_ass = np.zeros(len(self._items), dtype=np.float32)
         p_nd, p_na = self._null_powers()
 
-        if mode in ("causal", "both"):
-            # Читаем оба базиса: направленный фазовый (link_cause / remember_pair) и волновой (link_prev)
-            qd_dir = self.encode(query, role_weight=0.55, is_query=True, emb=q_emb, for_directed=True)
+        if mode in ("causal", "causal2", "both", "auto"):
+            qd_dir = self.encode(query, role_weight=0.65, is_query=True, emb=q_emb, for_directed=True)
+            W_dir = np.stack(
+                [self.encode(it.text, role_weight=0.65, emb=self._embs[i], for_directed=True) for i, it in enumerate(self._items)],
+                axis=0,
+            )
+            def _hampel_peak_gate(vec: np.ndarray, *, min_z: float = 2.8) -> np.ndarray:
+                """Защита от OOD-шума (направленный сигнал должен выделяться над фоном или нулевым шумом)."""
+                if vec.size < 4:
+                    return vec
+                mx_v = float(vec.max())
+                med_v = float(np.median(vec))
+                mad_v = max(float(np.median(np.abs(vec - med_v))) * 1.4826, 1e-4)
+                z_v = (mx_v - med_v) / mad_v
+                # Если в базе >= 25% однотипных целей, сама медиана/MAD завышаются (как 6 похожих алертов);
+                # тогда смотрим на нижний квартиль как оценку шумового фона и на абсолютный косинус >= 0.14.
+                q25 = float(np.percentile(vec, 25))
+                if z_v >= float(min_z):
+                    gain = min(1.0, (z_v - (float(min_z) - 0.3)) / 3.0)
+                    return (gain * np.maximum(0.0, vec - med_v)).astype(np.float32)
+                if mx_v >= 0.18 and (mx_v - q25) >= 0.14:
+                    return np.maximum(0.0, vec - q25).astype(np.float32)
+                return np.zeros_like(vec)
+
             yd1 = self._bond_read(self._dir_tot, qd_dir)
             yd1_p = float(np.vdot(yd1, yd1).real) / self.n
-            gd1 = _stein(p_nd, yd1_p)
-            sc_d1 = gd1 * np.maximum(0.0, np.real(W.conj() @ yd1) / (self.n * float(np.sqrt(yd1_p)))) if (gd1 > 0.0 and yd1_p > 1e-12) else np.zeros(len(self._items), dtype=np.float32)
+            sc_d1 = _hampel_peak_gate(np.maximum(0.0, np.real(W_dir.conj() @ yd1) / (self.n * float(np.sqrt(yd1_p))))) if yd1_p > 1e-12 else np.zeros(len(self._items), dtype=np.float32)
             yd2 = self._bond_read(self._dir_tot, q_wave)
             yd2_p = float(np.vdot(yd2, yd2).real) / self.n
-            gd2 = _stein(p_nd, yd2_p)
-            sc_d2 = gd2 * np.maximum(0.0, np.real(W.conj() @ yd2) / (self.n * float(np.sqrt(yd2_p)))) if (gd2 > 0.0 and yd2_p > 1e-12) else np.zeros(len(self._items), dtype=np.float32)
-            sc_dir = np.maximum(sc_d1, sc_d2)
+            sc_d2 = _hampel_peak_gate(np.maximum(0.0, np.real(W.conj() @ yd2) / (self.n * float(np.sqrt(yd2_p))))) if yd2_p > 1e-12 else np.zeros(len(self._items), dtype=np.float32)
+            sc_dir = np.maximum(sc_d1, sc_d2).astype(np.float32)
+            if mode in ("causal2", "auto"):
+                sc_d2_list = []
+                for y_src, y_p, W_tgt in ((yd1, yd1_p, W_dir), (yd2, yd2_p, W)):
+                    if y_p > 1e-12:
+                        y_h1 = y_src * (float(np.sqrt(self.n)) / max(float(np.linalg.norm(y_src)), 1e-9))
+                        y_h2 = self._bond_read(self._dir_tot, y_h1)
+                        yh2_p = float(np.vdot(y_h2, y_h2).real) / self.n
+                        if yh2_p > 1e-12:
+                            sc_d2_list.append(
+                                _hampel_peak_gate(
+                                    np.maximum(0.0, np.real(W_tgt.conj() @ y_h2) / (self.n * float(np.sqrt(yh2_p)))),
+                                    min_z=2.2,
+                                )
+                            )
+                if sc_d2_list:
+                    sc_dir2 = np.maximum.reduce(sc_d2_list).astype(np.float32)
 
-        if mode in ("content", "both"):
+        if mode in ("content", "both", "auto"):
             qa = self._assoc_wave(query, q_emb)
             ya = self._bond_read(self._assoc_tot, qa)
             ya_p = float(np.vdot(ya, ya).real) / self.n
             ga = _stein(p_na, ya_p)
             if ga > 0.0 and ya_p > 1e-12:
-                sc_ass = ga * np.maximum(0.0, np.real(W.conj() @ ya) / (self.n * float(np.sqrt(ya_p))))
+                sc_ass = (ga * np.maximum(0.0, np.real(W.conj() @ ya) / (self.n * float(np.sqrt(ya_p))))).astype(np.float32)
 
-        if mode == "causal":
-            raw = sc_dir
+        p_use = float(self._att_sharp if sharpness is None else sharpness)
+        if mode == "auto":
+            def _norm_axis(v: np.ndarray, *, min_peak: float = 0.05) -> np.ndarray:
+                if not bool(ns_mask.any()):
+                    return np.zeros_like(v)
+                sub = v[ns_mask]
+                mx = float(sub.max())
+                if mx <= float(min_peak):
+                    return np.zeros_like(v)
+                med = float(np.median(sub)) if sub.size >= 4 else 0.0
+                # Масштабируем ось по её реальному пику (если пик сильный — 1.0, если слабый фоновый шум — гасим),
+                # чтобы слабая фоновая ось не забивала сильную.
+                strength = min(1.0, mx / max(float(min_peak) * 3.0, 1e-6))
+                return (strength * np.maximum(0.0, v - med) / max(mx - med, 1e-6)).astype(np.float32)
+            ax_sc = {
+                "content": _norm_axis(sc_content, min_peak=0.20),
+                "assoc": _norm_axis(sc_ass, min_peak=0.05),
+                "causal": _norm_axis(sc_dir, min_peak=0.10),
+                "causal2": _norm_axis(sc_dir2, min_peak=0.10),
+            }
+            ax_en = {ax: float(sc[ns_mask].max()) if bool(ns_mask.any()) else 0.0 for ax, sc in ax_sc.items()}
+            w_ax = self._attend_axis_weights(q_wave, ax_en)
+            raw = (w_ax[0] * ax_sc["content"] + w_ax[1] * ax_sc["assoc"] + w_ax[2] * ax_sc["causal"] + w_ax[3] * ax_sc["causal2"]).astype(np.float32)
+            ax_w_dict = {ax: round(float(w_ax[i]), 4) for i, ax in enumerate(self._att_axes)}
+            self._att_last = {
+                "q_wave": q_wave.copy(), "valid_idx": np.flatnonzero(ns_mask),
+                "ax_sc": {ax: sc.copy() for ax, sc in ax_sc.items()},
+                "ax_en": dict(ax_en), "w_ax": w_ax.copy(),
+            }
+        elif mode == "causal":
+            raw, ax_w_dict = sc_dir, {"causal": 1.0}
+        elif mode == "causal2":
+            raw, ax_w_dict = sc_dir2, {"causal2": 1.0}
         elif mode == "content":
-            raw = 0.50 * sc_emb + 0.30 * sc_wav + 0.20 * sc_ass
+            raw, ax_w_dict = (0.50 * sc_emb + 0.30 * sc_wav + 0.20 * sc_ass).astype(np.float32), {"content": 1.0}
         else:
-            raw = 0.40 * sc_emb + 0.25 * sc_wav + 0.25 * sc_dir + 0.10 * sc_ass
+            raw = (0.40 * sc_emb + 0.25 * sc_wav + 0.25 * sc_dir + 0.10 * sc_ass).astype(np.float32)
+            ax_w_dict = {"content": 0.65, "causal": 0.25, "assoc": 0.10}
 
         raw = np.where(ns_mask, raw, -1.0)
         valid_idx = np.flatnonzero(ns_mask)
@@ -1299,10 +1389,16 @@ class HolographicMemory:
 
         has_ev = (
             (mode == "causal" and float(sc_dir[best_i]) >= 0.12)
-            or (mode != "causal" and (float(sc_emb[best_i]) >= float(abstain_min_emb) or float(sc_dir[best_i]) >= 0.14))
+            or (mode == "causal2" and float(sc_dir2[best_i]) >= 0.08)
+            or (mode not in ("causal", "causal2") and (
+                float(sc_emb[best_i]) >= float(abstain_min_emb)
+                or float(sc_dir[best_i]) >= 0.14
+                or float(sc_dir2[best_i]) >= 0.10
+            ))
         )
         if not has_ev or s1 <= 0.05:
-            return {"abstain": True, "visibility": 0.0, "weights": [], "items": [], "wave": zero_w, "embedding": None}
+            empty["axis_weights"] = ax_w_dict
+            return empty
 
         # Фоновый бар + степенное заострение (без softmax/exp!)
         if cand.size >= 4:
@@ -1314,10 +1410,11 @@ class HolographicMemory:
         excess = np.maximum(0.0, cand - bar)
         if float(excess.max()) <= 1e-9:
             excess = np.maximum(0.0, cand - max(0.0, s2 * 0.5))
-        w_raw = np.power(excess, max(1.0, float(sharpness)))
+        w_raw = np.power(excess, max(1.0, p_use))
         w_sum = float(w_raw.sum())
         if w_sum <= 1e-12:
-            return {"abstain": True, "visibility": 0.0, "weights": [], "items": [], "wave": zero_w, "embedding": None}
+            empty["axis_weights"] = ax_w_dict
+            return empty
         w_norm = w_raw / w_sum
 
         mix_wave = (w_norm.astype(np.complex64)[:, None] * W[valid_idx]).sum(axis=0)
@@ -1330,8 +1427,7 @@ class HolographicMemory:
             mix_emb = mix_emb / men
 
         order = np.argsort(-w_norm)[:max(1, int(top_k))]
-        items_out = []
-        weights_out = []
+        items_out, weights_out = [], []
         for loc in order.tolist():
             wv = float(w_norm[loc])
             if wv < 1e-4:
@@ -1339,20 +1435,97 @@ class HolographicMemory:
             ii = int(valid_idx[loc])
             it = self._items[ii]
             weights_out.append((it.item_id, round(wv, 4)))
-            items_out.append({
-                "id": it.item_id,
-                "text": it.text,
-                "weight": round(wv, 4),
-                "raw_score": round(float(cand[loc]), 4),
-            })
+            items_out.append({"id": it.item_id, "text": it.text, "weight": round(wv, 4), "raw_score": round(float(cand[loc]), 4)})
         return {
-            "abstain": False,
-            "visibility": round(float(vis), 4),
-            "weights": weights_out,
-            "items": items_out,
-            "wave": mix_wave,
-            "embedding": mix_emb,
+            "abstain": False, "visibility": round(float(vis), 4),
+            "weights": weights_out, "items": items_out,
+            "wave": mix_wave, "embedding": mix_emb,
+            "axis_weights": ax_w_dict, "meta_plasticity": round(float(self._meta_plasticity), 3),
         }
+
+    def attend_feedback(
+        self,
+        reward: float = 0.0,
+        *,
+        target_id: int | None = None,
+        lr: float = 0.35,
+        gate_lr: float = 0.25,
+    ) -> dict[str, Any]:
+        """5-й уровень обучения (без backprop): 3-факторная RPE-пластичность осей `attend()` + мета-пластичность."""
+        last = self._att_last
+        if last is None:
+            return {"updated": False, "rpe": 0.0, "axis_weights": {}, "meta_plasticity": round(float(self._meta_plasticity), 3)}
+        axes = self._att_axes
+        q_wave, valid_idx, ax_sc, w_ax = last["q_wave"], last["valid_idx"], last["ax_sc"], last["w_ax"]
+        axis_credit = np.zeros(len(axes), dtype=np.float32)
+        if target_id is not None:
+            t_idx = next((i for i, it in enumerate(self._items) if it.item_id == int(target_id)), None)
+            if t_idx is not None:
+                for i, ax in enumerate(axes):
+                    sc_v = ax_sc[ax]
+                    if float(last["ax_en"].get(ax, 0.0)) <= 1e-6:
+                        axis_credit[i] = 0.0
+                        continue
+                    med_a = float(np.median(sc_v[valid_idx])) if valid_idx.size >= 3 else 0.0
+                    val_t = max(0.0, float(sc_v[t_idx]) - med_a)
+                    mx_a = max(float(sc_v[valid_idx].max()) - med_a, 1e-6) if valid_idx.size > 0 else 1.0
+                    # Засчитываем заслугу только если ось реально поставила цель в лидеры (не вознаграждаем шумовые оси).
+                    is_top = 1.0 if float(sc_v[t_idx]) >= float(sc_v[valid_idx].max()) - 1e-5 else 0.15
+                    axis_credit[i] = is_top * (val_t / mx_a) if val_t > 0.15 else 0.0
+                best_hit = float(axis_credit.max()) if float(axis_credit.max()) > 1e-6 else 1.0
+                r_eff = float(np.clip(2.0 * (float(np.dot(w_ax, axis_credit)) / best_hit) - 1.0, -1.0, 1.0)) if reward == 0.0 else float(reward)
+            else:
+                r_eff = float(reward)
+        else:
+            r_eff = float(reward)
+
+        rpe = float(r_eff - self._att_r_base)
+        self._att_r_base = 0.85 * self._att_r_base + 0.15 * r_eff
+        self._meta_plasticity = float(np.clip(0.80 * self._meta_plasticity + 0.20 * (1.0 + min(1.5, abs(rpe))), 0.5, 2.5))
+        eff_lr = float(lr) * self._meta_plasticity
+        q_u = q_wave * (float(np.sqrt(self.n)) / max(float(np.linalg.norm(q_wave)), 1e-9))
+
+        if float(axis_credit.max()) > 1e-5:
+            # Сравниваем только среди реально активных осей (чтобы не душить `content` в задаче, где `content` молчал).
+            active_mask = np.asarray([1.0 if float(last["ax_en"].get(ax, 0.0)) > 1e-6 else 0.0 for ax in axes], dtype=np.float32)
+            target_p = (axis_credit / max(float(axis_credit.sum()), 1e-6)).astype(np.float32)
+            delta = (target_p - w_ax) * active_mask
+            # Мягкий возврат `_att_theta` к центру (L2-регуляризация), чтобы одна ось не уходила в 0.99.
+            self._att_theta = np.clip(0.96 * self._att_theta + eff_lr * delta, -2.5, 2.5).astype(np.float32)
+            for i in range(len(axes)):
+                d_i = float(delta[i])
+                if abs(d_i) > 1e-4:
+                    self._att_gate[i] = (0.992 * self._att_gate[i] + (float(gate_lr) * self._meta_plasticity * d_i) * q_u).astype(np.complex64)
+        else:
+            centered = w_ax - float(w_ax.mean())
+            self._att_theta = np.clip(self._att_theta + eff_lr * rpe * centered, -4.0, 4.0).astype(np.float32)
+            for i in range(len(axes)):
+                self._att_gate[i] = (0.995 * self._att_gate[i] + (float(gate_lr) * rpe * float(centered[i])) * q_u).astype(np.complex64)
+
+        self._att_sharp = float(np.clip(self._att_sharp + 0.08 * rpe, 1.5, 5.0))
+        self._att_updates += 1
+        cur_w = self._attend_axis_weights(q_wave, last["ax_en"])
+        return {
+            "updated": True, "rpe": round(rpe, 4), "sharpness": round(self._att_sharp, 3),
+            "meta_plasticity": round(self._meta_plasticity, 3),
+            "axis_weights": {ax: round(float(cur_w[i]), 4) for i, ax in enumerate(axes)},
+            "updates": self._att_updates,
+        }
+
+    def attend_stats(self) -> dict[str, Any]:
+        """Состояние 5-го уровня обучения (веса осей `attend`, острота и мета-пластичность)."""
+        th = self._att_theta
+        w = np.exp(th - float(th.max()))
+        w = w / max(float(w.sum()), 1e-9)
+        return {
+            "global_axis_weights": {ax: round(float(w[i]), 4) for i, ax in enumerate(self._att_axes)},
+            "sharpness": round(float(self._att_sharp), 3),
+            "meta_plasticity": round(float(self._meta_plasticity), 3),
+            "reward_baseline": round(float(self._att_r_base), 4),
+            "updates": int(self._att_updates),
+            "gate_norm": round(float(np.linalg.norm(self._att_gate)) / float(np.sqrt(self.n)), 4),
+        }
+
 
     def familiarity(self, text: str) -> dict[str, Any]:
         """Прямое O(1)-чтение силы следа из всех 5 уровней голограммы `M_assoc` (работает даже без каталога `_items`).
@@ -1482,6 +1655,13 @@ class HolographicMemory:
             "embed_model": getattr(self.embedder, "model", "") or "custom",
             "embed_dim": edim_i,
             "next_id": self._next_id, "sleep_cycles": self._sleep_cycles, "pressure": self._pressure,
+            "att_meta": {
+                "theta": [round(float(v), 6) for v in self._att_theta.tolist()],
+                "sharp": round(float(self._att_sharp), 4),
+                "r_base": round(float(self._att_r_base), 6),
+                "meta_plasticity": round(float(self._meta_plasticity), 4),
+                "updates": int(self._att_updates),
+            },
             "items": [
                 {"id": it.item_id, "text": it.text, "role": it.role, "salience": it.salience,
                  "hits": it.hits, "meta": it.meta, "strength": st}
@@ -1492,7 +1672,8 @@ class HolographicMemory:
         with zipfile.ZipFile(tmp, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
             zf.writestr("meta.json", json.dumps(meta, ensure_ascii=False).encode("utf-8"))
             for name, arr in (("M_dir_re", self.M_dir.real), ("M_dir_im", self.M_dir.imag),
-                              ("M_assoc_re", self.M_assoc.real), ("M_assoc_im", self.M_assoc.imag)):
+                              ("M_assoc_re", self.M_assoc.real), ("M_assoc_im", self.M_assoc.imag),
+                              ("att_gate_re", self._att_gate.real), ("att_gate_im", self._att_gate.imag)):
                 buf = io.BytesIO()
                 np.save(buf, arr.astype(np.float16), allow_pickle=False)
                 zf.writestr(f"{name}.npy", buf.getvalue())
@@ -1535,7 +1716,19 @@ class HolographicMemory:
             inst._next_id = int(meta["next_id"])
             inst._sleep_cycles = int(meta["sleep_cycles"])
             inst._pressure = float(meta["pressure"])
+            if "att_meta" in meta and isinstance(meta["att_meta"], dict):
+                am = meta["att_meta"]
+                if "theta" in am and len(am["theta"]) == len(inst._att_axes):
+                    inst._att_theta = np.asarray(am["theta"], dtype=np.float32)
+                inst._att_sharp = float(am.get("sharp", 3.0))
+                inst._att_r_base = float(am.get("r_base", 0.0))
+                inst._meta_plasticity = float(am.get("meta_plasticity", 1.0))
+                inst._att_updates = int(am.get("updates", 0))
             ld = lambda k: np.load(io.BytesIO(zf.read(f"{k}.npy")), allow_pickle=False).astype(np.float32)  # noqa: E731
+            if "att_gate_re.npy" in zf.namelist() and "att_gate_im.npy" in zf.namelist():
+                ag = ld("att_gate_re") + 1j * ld("att_gate_im")
+                if ag.shape == inst._att_gate.shape:
+                    inst._att_gate[:] = ag.astype(np.complex64)
             cur_dim = getattr(emb_obj, "dim", None)
             cur_model = str(getattr(emb_obj, "model", "") or "")
             saved_dim = int(meta.get("embed_dim", -1))

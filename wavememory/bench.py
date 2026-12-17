@@ -393,7 +393,7 @@ def _check_mcp_service(emb) -> None:
         in_hit = svc.recall(query="python run.py port 8780", top_k=3)
         assert in_hit["found"] and in_hit["memories"] and "8780" in in_hit["memories"][0]["text"]
 
-        # Check softmax-free Wave-LCA attend() (weighted mixing + causal mode + OOD abstain)
+        # Check softmax-free Wave-LCA attend() + Level-5 learning (mode="auto" + attend_feedback)
         att_ok = mem.attend("python run.py port 8780", mode="content", namespace="demo_repo")
         assert not att_ok["abstain"] and att_ok["items"] and "8780" in att_ok["items"][0]["text"]
         assert abs(sum(w for _, w in att_ok["weights"]) - 1.0) < 0.05
@@ -402,6 +402,39 @@ def _check_mcp_service(emb) -> None:
         assert "auth service fails" in att_causal["items"][0]["text"]
         att_ood = mem.attend("red borscht soup recipe with beetroot", mode="both", namespace="demo_repo")
         assert att_ood["abstain"] and att_ood["items"] == []
+
+        # Level-5 RPE training of attention axis weights (content + 1-hop + 2-hop) + persistence
+        l5_m = HolographicMemory(embedder=emb, size="small")
+        l5_tasks = []
+        for i in range(4):
+            s = f"alpha{i} dns resolver failure in sector{i}"
+            m = f"beta{i} oauth token validator stalls"
+            r = f"gamma{i} payment checkout returns 502"
+            id_m = l5_m.add(m, salience=1.5, namespace="l5", link_prev=False)
+            id_r = l5_m.add(r, salience=1.5, namespace="l5", link_prev=False)
+            l5_m.link_cause(s, id_m)
+            l5_m.remember_pair(m, r)
+            l5_tasks.append((s, id_r))
+            tr = f"delta{i} worker heap leak alert"
+            ac = f"eps{i} drain and restart celery pool"
+            id_a = l5_m.add(ac, salience=1.5, namespace="l5", link_prev=False)
+            l5_m.link_cause(tr, id_a)
+            l5_tasks.append((tr, id_a))
+            fact = f"zeta{i} ingress tls listens on port {8100 + i}"
+            id_f = l5_m.add(fact, salience=1.5, namespace="l5", link_prev=False)
+            l5_tasks.append((f"zeta{i} port {8100 + i} tls", id_f))
+        l5_before = sum(1 for q, tid in l5_tasks if (r := l5_m.attend(q, mode="auto", namespace="l5", top_k=3)) and not r["abstain"] and r["items"] and r["items"][0]["id"] == tid)
+        for _ in range(4):
+            for q, tid in l5_tasks:
+                l5_m.attend(q, mode="auto", namespace="l5", top_k=3)
+                l5_m.attend_feedback(target_id=tid, lr=0.45, gate_lr=0.60)
+        l5_after = sum(1 for q, tid in l5_tasks if (r := l5_m.attend(q, mode="auto", namespace="l5", top_k=3)) and not r["abstain"] and r["items"] and r["items"][0]["id"] == tid)
+        assert l5_after >= l5_before and l5_after >= 10, f"Level-5 attend_feedback failed: {l5_before} -> {l5_after}/{len(l5_tasks)}"
+        sp_l5 = Path(td) / "l5_test.wmem"
+        l5_m.save(sp_l5)
+        l5_re = HolographicMemory.load(sp_l5, embedder=emb)
+        l5_rel = sum(1 for q, tid in l5_tasks if (r := l5_re.attend(q, mode="auto", namespace="l5", top_k=3)) and not r["abstain"] and r["items"] and r["items"][0]["id"] == tid)
+        assert l5_rel >= 10 and l5_re.attend_stats()["updates"] >= 48, f"Level-5 reload failed: {l5_rel}"
 
         srv = create_mcp_server(svc)
         assert srv is not None
