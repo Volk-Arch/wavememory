@@ -22,10 +22,19 @@ from .embedder import DEFAULT_LOCAL_MODEL, OpenAIEmbedder, get_local_embedder
 from .engine import MEMORY_PROFILES, HolographicMemory
 from .sleep_context import DEFAULT_UPSTREAMS, estimate_salience, probe_local_upstream
 
-try:
-    from mcp.server.mcpserver import MCPServer as _MCPServer
-except ImportError:  # pragma: no cover - fallback for mcp 1.x
-    from mcp.server.fastmcp import FastMCP as _MCPServer  # type: ignore[no-redef]
+
+def _load_mcp_server_class():
+    try:
+        from mcp.server.mcpserver import MCPServer as _cls
+        return _cls
+    except ImportError:
+        try:
+            from mcp.server.fastmcp import FastMCP as _cls  # type: ignore[no-redef]
+            return _cls
+        except ImportError as exc:
+            raise ImportError(
+                "The optional 'mcp' package is required for create_mcp_server(); install with `pip install mcp`."
+            ) from exc
 
 
 def _default_memory_path() -> Path:
@@ -196,13 +205,16 @@ class WaveMemoryService:
         with self._lock:
             if len(b_terms) >= 2 and not ex_terms:
                 bridge_hits = self.memory.bridge(b_terms[0], b_terms[1], top_k=k, namespace=ns, include_global=True)
+                diamond_hits = self.memory.causal_diamond(
+                    b_terms[0], b_terms[1], max_hops=4, namespace=ns, include_global=True,
+                )
                 pos_list = list(b_terms) + ([q] if q else [])
                 comp_hits = self.memory.recall(
                     positive=pos_list, top_k=k, namespace=ns, include_global=True, expand_neighbors=exp_n,
                 )
                 seen: set[int] = set()
                 hits: list[dict[str, Any]] = []
-                for h in bridge_hits + comp_hits:
+                for h in diamond_hits + bridge_hits + comp_hits:
                     hid = int(h["id"])
                     if hid not in seen:
                         seen.add(hid)
@@ -283,6 +295,7 @@ class WaveMemoryService:
 
 def create_mcp_server(service: WaveMemoryService) -> Any:
     """Creates official MCPServer with two emergent tools (`remember`, `recall`) and `wavememory://status`."""
+    _MCPServer = _load_mcp_server_class()
     server = _MCPServer(
         name="wavememory",
         instructions=(

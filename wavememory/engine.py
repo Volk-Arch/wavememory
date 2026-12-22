@@ -254,6 +254,7 @@ class HolographicMemory:
 
         self.M_dir = np.zeros((LADDER, self.n, self.k), dtype=np.complex64)
         self.M_assoc = np.zeros((LADDER, self.n, self.k), dtype=np.complex64)
+        self.M_rule: np.ndarray | None = None  # 2-й кортикальный этаж абстрактных правил MR (выделяется лениво)
         self._C = (2.0 ** np.arange(LADDER, dtype=np.float32))
         self._dir_tot = np.zeros((self.n, self.k), dtype=np.complex64)
         self._assoc_tot = np.zeros((self.n, self.k), dtype=np.complex64)
@@ -756,6 +757,245 @@ class HolographicMemory:
             "confidence": round(norm, 4),
             "abstain": abstain,
             "top": [(c, round(float(s), 4)) for c, s in top[: int(top_k)]],
+        }
+
+    def predict_cause(
+        self,
+        effect: str,
+        candidates: list[str],
+        top_k: int = 3,
+        *,
+        steps: int = 1,
+    ) -> list[tuple[str, float]]:
+        """Опережающая ветвь Kᵀ на направленном кристалле `M_dir`: обратный запрос `effect ← ?`
+        (восстанавливает причину / раннюю стадию на `1..steps` шагов назад без хранения `M^T`)."""
+        if not candidates:
+            return []
+        n_steps = max(1, int(steps))
+        cur_w = self.encode(effect, role_weight=0.65, is_query=True, for_directed=True)
+        cand_z = [self.encode(c, role_weight=0.65, for_directed=True) for c in candidates]
+        u_arr = np.stack([self.lat.hop(z) for z in cand_z], axis=0)
+        z_arr = np.stack(cand_z, axis=0)
+
+        for step in range(n_steps):
+            u_back = self._bond_read_back(self._dir_tot, cur_w)
+            un = float(np.linalg.norm(u_back))
+            if un <= 1e-9:
+                return []
+            scores = np.real(u_arr.conj() @ u_back) / (self.n * max(un / np.sqrt(float(self.n)), 1e-9))
+            if step + 1 < n_steps:
+                pos_w = np.maximum(0.0, scores)
+                if float(pos_w.max()) <= 1e-6:
+                    return []
+                med = float(np.median(pos_w)) if pos_w.size >= 3 else 0.0
+                w_mix = np.power(np.maximum(0.0, pos_w - med), 2.0).astype(np.float32)
+                if float(w_mix.sum()) <= 1e-9:
+                    return []
+                cur_w = (w_mix.astype(np.complex64)[:, None] * z_arr).sum(axis=0)
+                cn = float(np.linalg.norm(cur_w))
+                if cn <= 1e-9:
+                    return []
+                cur_w = (cur_w * (np.sqrt(float(self.n)) / cn)).astype(np.complex64)
+            else:
+                scored = [(candidates[i], float(scores[i])) for i in range(len(candidates))]
+                scored.sort(key=lambda kv: -kv[1])
+                return scored[: int(top_k)]
+        return []
+
+    def causal_diamond(
+        self,
+        a: str,
+        b: str,
+        *,
+        max_hops: int = 4,
+        namespace: str | None = None,
+        include_global: bool = True,
+        min_score: float = 0.08,
+    ) -> list[dict[str, Any]]:
+        """Многошаговый причинный ромб `C[a] ∩ Cᵀ[b]` (Commit_Labs):
+        пересекает запаздывающую волну от `a` вперёд по `M_dir` (`K`) с опережающей волной
+        от `b` назад по `M_dir^T` (`Kᵀ`), восстанавливая упорядоченную цепочку `a → x1 → x2 → ... → b`."""
+        if not self._items or max_hops < 2:
+            return []
+        allowed = ({str(namespace)} | ({"global"} if include_global else set())) if namespace is not None else None
+        exclude = {a.strip().lower(), b.strip().lower()}
+        valid = [
+            i for i, it in enumerate(self._items)
+            if (allowed is None or (it.meta or {}).get("ns", "default") in allowed)
+            and it.text.strip().lower() not in exclude
+        ]
+        if not valid:
+            return []
+
+        W_dir = np.stack(
+            [self.encode(self._items[i].text, role_weight=0.65, emb=self._embs[i], for_directed=True) for i in valid],
+            axis=0,
+        )
+        U_dir = np.stack([self.lat.hop(w) for w in W_dir], axis=0)
+        W_sem = np.stack([self._waves[i] for i in valid], axis=0)
+        U_sem = np.stack([self.lat.hop(w) for w in W_sem], axis=0)
+        n_v = len(valid)
+
+        def _fwd(src_d: np.ndarray, src_s: np.ndarray) -> np.ndarray:
+            out = np.zeros(n_v, dtype=np.float32)
+            for sw, Wt in ((src_d, W_dir), (src_s, W_sem)):
+                y = self._bond_read(self._dir_tot, sw)
+                yn = float(np.linalg.norm(y)) / np.sqrt(float(self.n))
+                if yn > 1e-9:
+                    out = np.maximum(out, np.maximum(0.0, np.real(Wt.conj() @ y) / (self.n * yn)))
+            return out
+
+        def _bwd(dst_d: np.ndarray, dst_s: np.ndarray) -> np.ndarray:
+            out = np.zeros(n_v, dtype=np.float32)
+            for dw, Ut in ((dst_d, U_dir), (dst_s, U_sem)):
+                u = self._bond_read_back(self._dir_tot, dw)
+                un = float(np.linalg.norm(u)) / np.sqrt(float(self.n))
+                if un > 1e-9:
+                    out = np.maximum(out, np.maximum(0.0, np.real(Ut.conj() @ u) / (self.n * un)))
+            return out
+
+        def _expand(init_sc: np.ndarray, step_fn) -> list[np.ndarray]:
+            layers: list[np.ndarray] = []
+            cur = init_sc
+            for _ in range(int(max_hops) - 1):
+                if float(cur.max()) < float(min_score):
+                    break
+                layers.append(cur)
+                top_loc = [j for j in np.argsort(-cur)[: min(4, n_v)].tolist() if float(cur[j]) >= float(min_score)]
+                if not top_loc:
+                    break
+                nxt = np.zeros(n_v, dtype=np.float32)
+                for j in top_loc:
+                    nxt = np.maximum(nxt, float(cur[j]) * step_fn(W_dir[j], W_sem[j]))
+                cur = nxt
+            return layers
+
+        fwd_layers = _expand(
+            _fwd(self.encode(a, role_weight=0.65, is_query=True, for_directed=True),
+                 self.encode(a, role_weight=0.25, is_query=True)),
+            _fwd,
+        )
+        bwd_layers = _expand(
+            _bwd(self.encode(b, role_weight=0.65, is_query=True, for_directed=True),
+                 self.encode(b, role_weight=0.25, is_query=True)),
+            _bwd,
+        )
+        if not fwd_layers or not bwd_layers:
+            return []
+
+        best_for: dict[int, tuple[int, float, float, float]] = {}
+        for f_step, f_sc in enumerate(fwd_layers):
+            for b_step, b_sc in enumerate(bwd_layers):
+                if f_step + b_step + 2 > int(max_hops):
+                    continue
+                both = np.sqrt(f_sc * b_sc)
+                # Требуем, чтобы КАЖДАЯ из двух ветвей (и от `a`, и к `b`) преодолела порог `min_score`,
+                # иначе тупик с сильным `from_a` и шумовым `to_b` просачивается через sqrt(from_a * to_b)!
+                ok = (f_sc >= float(min_score)) & (b_sc >= float(min_score)) & (both >= float(min_score))
+                for j in np.flatnonzero(ok).tolist():
+                    sv = float(both[j])
+                    prev = best_for.get(j)
+                    if prev is None or sv > prev[1]:
+                        best_for[j] = (f_step + 1, sv, float(f_sc[j]), float(b_sc[j]))
+
+        ordered = sorted(best_for.items(), key=lambda kv: (kv[1][0], -kv[1][1]))
+        return [
+            {
+                "id": self._items[valid[j]].item_id, "text": self._items[valid[j]].text, "step": hop_i,
+                "score": round(sv, 4), "from_a": round(fa, 4), "to_b": round(tb, 4),
+                "namespace": (self._items[valid[j]].meta or {}).get("ns", "default"),
+                "meta": self._items[valid[j]].meta,
+            }
+            for j, (hop_i, sv, fa, tb) in ordered
+        ]
+
+    def _context_wave(self, text: str) -> np.ndarray:
+        """Дистрибутивный контекстный отпечаток понятия по его соседям в `M_dir + M_assoc`
+        (в центрированном базисе живых эпизодов без самоэха)."""
+        z_d = self.encode(text, role_weight=0.65, is_query=True, for_directed=True)
+        z_s = self.encode(text, role_weight=0.25, is_query=True)
+        y = self._bond_read(self._dir_tot, z_d) + self._bond_read(self._dir_tot, z_s) + 0.5 * self._bond_read(self._assoc_tot, z_s)
+        yn = float(np.linalg.norm(y))
+        if yn <= 1e-9:
+            return np.zeros(self.n, dtype=np.complex64)
+        if self._items:
+            W_dir = np.stack(
+                [self.encode(it.text, role_weight=0.65, emb=self._embs[i], for_directed=True) for i, it in enumerate(self._items)],
+                axis=0,
+            )
+            W_all = np.concatenate([W_dir, np.stack(self._waves, axis=0)], axis=0)
+            sc = np.real(W_all.conj() @ y) / float(self.n)
+            low = text.strip().lower()
+            for i, it in enumerate(self._items):
+                if it.text.strip().lower() == low:
+                    sc[i] = -1.0
+                    sc[len(self._items) + i] = -1.0
+            valid_sc = sc[sc > -0.5]
+            med = float(np.median(valid_sc)) if valid_sc.size >= 3 else 0.0
+            mad = float(np.median(np.abs(valid_sc - med))) * 1.4826 if valid_sc.size >= 3 else 0.0
+            bar = max(med + 1.5 * mad, 2.0 / np.sqrt(2.0 * float(self.n)))
+            w = np.maximum(0.0, sc - bar).astype(np.float32)
+            if float(w.sum()) > 1e-6:
+                c = (w.astype(np.complex64)[:, None] * W_all).sum(axis=0)
+                cn = float(np.linalg.norm(c))
+                if cn > 1e-6:
+                    return (c * (np.sqrt(float(self.n)) / cn)).astype(np.complex64)
+        return (y * (np.sqrt(float(self.n)) / yn)).astype(np.complex64)
+
+    def bind_rule(self, premises: list[str], conclusion: str, weight: float = 1.0) -> None:
+        """2-й кортикальный этаж (`M_rule`): записывает абстрактное правило `контекстный класс(premises) → conclusion`.
+        Новое понятие из того же контекстного класса автоматически наследует правило без общих слов."""
+        conc = (conclusion or "").strip()
+        if not conc:
+            return
+        if self.M_rule is None:
+            self.M_rule = np.zeros((self.n, self.k), dtype=np.complex64)
+        z_dst = self.encode(conc, role_weight=0.65, for_directed=True)
+        for prem in premises:
+            p = (prem or "").strip()
+            if not p:
+                continue
+            cw = self._context_wave(p)
+            if float(np.linalg.norm(cw)) <= 1e-6:
+                continue
+            u = self.lat.hop(cw)
+            self.M_rule += (np.conj(u[self.lat.nbr]) * (z_dst * float(weight))[:, None]).astype(np.complex64)
+
+    def infer_rule(
+        self,
+        cue: str,
+        candidates: list[str],
+        *,
+        top_k: int = 3,
+        threshold: float = 0.5,
+    ) -> dict[str, Any]:
+        """Применяет абстрактные правила 2-го этажа `M_rule`: `ctx(cue) → M_rule → candidates`
+        с честным отказом по видности (`abstain`)."""
+        if self.M_rule is None or not candidates:
+            return {"answer": None, "confidence": 0.0, "abstain": True, "top": []}
+        cw = self._context_wave(cue)
+        if float(np.linalg.norm(cw)) <= 1e-6:
+            return {"answer": None, "confidence": 0.0, "abstain": True, "top": []}
+        y = self._bond_read(self.M_rule, cw)
+        yn = float(np.linalg.norm(y)) / np.sqrt(float(self.n))
+        if yn <= 1e-6:
+            return {"answer": None, "confidence": 0.0, "abstain": True, "top": []}
+        scored: list[tuple[str, float]] = []
+        for cand in candidates:
+            zc = self.encode(cand, role_weight=0.65, for_directed=True)
+            sc = float(np.real(np.vdot(zc, y))) / (self.n * max(yn, 1e-9))
+            scored.append((cand, max(0.0, sc)))
+        scored.sort(key=lambda kv: -kv[1])
+        s1 = float(scored[0][1])
+        s2 = float(scored[1][1]) if len(scored) > 1 else 0.0
+        vis = (s1 - s2) / s1 if s1 > 1e-9 else 0.0
+        min_sig = max(0.12, 4.0 / np.sqrt(2.0 * float(self.n)))
+        abstain = (s1 < min_sig) or (yn < 0.08) or (vis < float(threshold))
+        return {
+            "answer": None if abstain else scored[0][0],
+            "confidence": round(vis, 4),
+            "abstain": abstain,
+            "top": [(c, round(s, 4)) for c, s in scored[: int(top_k)]],
         }
 
     def add(
@@ -1649,7 +1889,8 @@ class HolographicMemory:
             "embed_model": getattr(self.embedder, "model", "") or "pending",
             "embed_dim": int(edim or 0),
             "sleep_cycles": self._sleep_cycles, "pressure": round(self._pressure, 2),
-            "memory_kb": round((self.M_dir.nbytes + self.M_assoc.nbytes) / 1024.0, 1),
+            "has_rules": self.M_rule is not None,
+            "memory_kb": round((self.M_dir.nbytes + self.M_assoc.nbytes + (self.M_rule.nbytes if self.M_rule is not None else 0)) / 1024.0, 1),
         }
 
     def save(self, path: str | Path) -> int:
@@ -1689,6 +1930,11 @@ class HolographicMemory:
                 buf = io.BytesIO()
                 np.save(buf, arr.astype(np.float16), allow_pickle=False)
                 zf.writestr(f"{name}.npy", buf.getvalue())
+            if self.M_rule is not None:
+                for name, arr in (("M_rule_re", self.M_rule.real), ("M_rule_im", self.M_rule.imag)):
+                    buf = io.BytesIO()
+                    np.save(buf, arr.astype(np.float16), allow_pickle=False)
+                    zf.writestr(f"{name}.npy", buf.getvalue())
             emb_arr = np.stack(self._embs, axis=0).astype(np.float16) if self._embs else np.zeros((0, edim_i), dtype=np.float16)
             buf = io.BytesIO()
             np.save(buf, emb_arr, allow_pickle=False)
@@ -1759,6 +2005,10 @@ class HolographicMemory:
             if same_emb or lazy_restore:
                 inst.M_dir[:] = ld("M_dir_re") + 1j * ld("M_dir_im")
                 inst.M_assoc[:] = ld("M_assoc_re") + 1j * ld("M_assoc_im")
+                if "M_rule_re.npy" in zf.namelist() and "M_rule_im.npy" in zf.namelist():
+                    mr = (ld("M_rule_re") + 1j * ld("M_rule_im")).astype(np.complex64)
+                    if mr.shape == (inst.n, inst.k):
+                        inst.M_rule = mr
                 inst._dir_tot = np.tensordot(inst._C, inst.M_dir, axes=([0], [0])).astype(np.complex64)
                 inst._assoc_tot = np.tensordot(inst._C, inst.M_assoc, axes=([0], [0])).astype(np.complex64)
                 saved_embs = ld("item_embs")
